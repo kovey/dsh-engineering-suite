@@ -1,0 +1,34 @@
+node_modules/
+*.log
+.tmp/
+
+# Coverage report (produced by scripts/coverage.sh, read by coverage_check).
+coverage/
+
+# --- the suite's trail ------------------------------------------------------
+# Config under `.dsh/engineering-suite/` is the TRUST ROOT: it decides what a gate
+# allows, so it must be committed and reviewed like code. Only RUNTIME state is
+# ignored — missions, gates, receipts, audit rows, session state and the kb index
+# are rewritten by every run and would otherwise make every delivery fail its
+# clean-tree check.
+#
+# (This file used to ignore `.dsh/` wholesale, which meant the gate configuration
+# itself was never committed: a fresh clone had no gate config at all, and a diff
+# could not show a tightened or loosened rule.)
+/.dsh/memory/
+# chat-interaction（上游 >=0.3.8）把入站附件与状态落在这里：图片/PDF 是二进制，
+# 不该进版本库，也不该成为每次收到附件就冒出来的未跟踪噪音。
+/.dsh/chat-interaction/
+/.dsh/engineering-suite/missions/
+/.dsh/engineering-suite/specs/
+/.dsh/engineering-suite/audit/
+/.dsh/engineering-suite/state/
+/.dsh/engineering-suite/kb/
+/.dsh/engineering-suite/deploy/
+/.dsh/engineering-suite/interaction/
+/.dsh/engineering-suite/coverage/
+# 子任务 worktree（AC-006）：每个并行子任务一个独立 checkout，里面的文件是
+# 工作副本而不是仓库内容；不忽略的话它们会以未跟踪文件的形式出现在主树的
+# `git status` 里，把每一次"干净工作区"检查变成脏。
+/.dsh/engineering-suite/worktrees/
+/.dsh/engineering-suite/*.jsonl

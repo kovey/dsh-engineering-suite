@@ -151,3 +151,25 @@ node scripts/fix-profile-install.mjs --profile ~/.dsh/profiles/tui --check    # 
   `cp <备份> <profile>/pnpm-workspace.yaml && cd <profile> && pnpm install`。
   没有 `dist` 的安装不会被当成成功——这是本脚本存在的理由。
 
+## 七、为什么仓库必须自带 `.npmignore`：packlist 会退回 `.gitignore`
+
+依赖的 `prepare` 在 pnpm 的临时 checkout 里**跑成功了**（日志有"构建 16 个包"），装完却仍然是源码壳——
+因为 pnpm 在把 prepared tree 打包进 CAS 之前要跑一次 npm-packlist，而 **packlist 在包根看不到 `.npmignore`
+时会退回读 `.gitignore`**（这是 npm 定义的规则，pnpm 沿用它）。本仓库的 `.gitignore` 里有 `dist/`，
+于是 `prepare` 刚生成的 16 个 `dist` 在打包这一步被全部过滤掉：安装退 0、`node_modules` 里没有 `dist`。
+
+所以仓库根必须有 `.npmignore`，内容 = `.gitignore` **去掉 `dist/` 那一行**：
+
+```bash
+sed '/^dist\/$/d' .gitignore > .npmignore   # 仓库根，提交上库
+pnpm pack --pack-destination .tmp/pack      # 打包验证
+tar -tzf .tmp/pack/dsh-engineering-suite-*.tgz | grep -cE '^package/packages/[^/]+/dist/index\.js$'   # 期望 16
+```
+
+三条边界不变：`dist/` 仍然**不进 git**（`.gitignore` 一字不改）；`node_modules/`、`.tmp/`、`coverage/` 等仍然
+**不进包**（`.npmignore` 原样保留这些规则）；`.npmignore` 自身不会被装进包（packlist 默认排除）。
+
+维护约束：**packlist 只读一个文件**。以后任何"既要 git 忽略、也要安装时排除"的规则要同时写进 `.gitignore`
+与 `.npmignore`；只写 `.gitignore` 的规则对安装不再生效。根因与完整实测矩阵见
+`docs/PLUGIN-UPDATE-DIAGNOSIS.md` §10.11。
+

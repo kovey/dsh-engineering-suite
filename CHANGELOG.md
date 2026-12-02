@@ -1,3 +1,28 @@
+## [未发布]
+
+### 修复 · 让 `dsh plugin update` 一次装出 dist（`.npmignore`）
+
+真实故障（诊断见 `docs/PLUGIN-UPDATE-DIAGNOSIS.md` §10）：`dsh plugin update` 升到新 commit 后退出码 **0**，
+但 `node_modules/dsh-engineering-suite/packages/*/dist` 是 **0 个**，套件起不来。上一轮已定性：profile 的
+`allowBuilds` 键是对的、`prepare` 也确实在 pnpm 的临时 checkout 里**构建成功**（日志有"构建 16 个包"），真正的
+第二道坎在打包这一步——pnpm 把 prepared tree 重新打包进 CAS 前会跑 npm-packlist，包根没有 `.npmignore` 时
+packlist **退回读 `.gitignore`**，而 `.gitignore` 里有 `dist/`，16 个构建产物因此被过滤掉，装进 `node_modules`
+的是一个源码壳。
+
+- **改动（AC-001）**：仓库根新增 `.npmignore`，由 `sed '/^dist\/$/d' .gitignore > .npmignore` 生成，即
+  `.gitignore` **只去掉 `dist/` 那一行**（`diff <(sed '/^dist\/$/d' .gitignore) .npmignore` 为空，
+  `grep dist .npmignore` 无命中）。`node_modules/`、`*.log`、`.tmp/`、`coverage/` 与 `.dsh/` 的运行时子目录
+  原样保留排除；`.gitignore` 一字未改（`dist/` 仍不进 git）；profile 未改动。
+- **打包验证（AC-002）**：`pnpm pack`（与 fetcher 用的是同一个 packlist）产出的 tarball 里
+  `packages/*/dist/index.js` = **16**、`packages/*/dist/` 文件共 1192 个、`node_modules` 条目 **0**、`.tmp` 条目 **0**；
+  tarball 4,687,632 B / 1733 条目（同一文件集去掉 dist 重打是 2,672,640 B / 541 条目）。计数要带锚点：不带锚点的
+  `grep -c 'packages/[^/]*/dist/index.js'` 会把同目录 16 个 `.js.map` 一起数成 32，看起来像多了一倍。
+- **文档（AC-003）**：`docs/PLUGIN-UPDATE-DIAGNOSIS.md` 新增 §10.11「仓库侧修法已实施」（生成命令、三条内容核对、
+  `pnpm pack` 验证命令与读数），§10.1 结论 4 与 §10.7 标题同步改为"已实施"；`docs/RELEASE.md` 新增 §七说明
+  "packlist 缺省退回 `.gitignore`"的机制、验证命令与维护约束（"git 要忽略、安装也要排除"的规则两个文件都要写）。
+- **回归（AC-004）**：`bash scripts/verify.sh --quiet` 与 `bash scripts/standards-check.sh --quiet` 全绿；
+  `.npmignore` 对仓库自身的构建与测试是惰性的——`scripts/`、`packages/*/src/`、`test/` 里没有任何代码读它。
+
 ## [0.9.1] — 2026-11-26
 
 ### 功能 · `suite init` 读取仓库里的**每一个**生态，而不只是第一个：供应链 manifests 取并集，审计命令按生态给出

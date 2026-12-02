@@ -289,6 +289,8 @@ const result = profile === 'desktop'
 
 这一节是**下一步的风险**，不是本次"没升级"的原因（原因见 §5）。
 
+> **2026-12-02 补记（以 §10 为准）**：§10 的实测推翻/补全了本节的推断。pnpm 12 在 `allowBuilds` 命中后**会**在临时 checkout 里跑 `prepare` 并成功构建 16 个 `dist`；真正的第二道坎是 pnpm 随后用 npm-packlist 重新打包 prepared tree，而仓库 `.gitignore` 里的 `dist/` 让这些产物被过滤掉。并且 `pnpm update`（`dsh plugin update` 的实际命令）不会运行 root project 的 `postinstall`，所以 profile 里那条"装完再构建"的脚本救不了 update。详见 §10。
+
 ### 6.1 只有我们的包需要在安装期构建
 
 | 包 | 版本 | `scripts.prepare` | `dsh.bundle` | `files` | 在 `allowBuilds` 里 |
@@ -383,6 +385,8 @@ strictDepBuilds: false
 
 **这一段是推断**：区分 H-A / H-B 需要一次真实安装的输出，而本任务明令不安装、不编译（AC-005），所以我没有跑。§9 给出一次就能定性的抓取方式。
 
+**§10 实测补上了第三种（也是实际发生的）分支 H-C**：`allowBuilds` 命中 → pnpm 在临时 checkout 里执行 `prepare` → 16 个 `dist` 构建成功 → 但 pnpm 用 packlist 重新打包 prepared tree 时按仓库 `.gitignore` 的 `dist/` 把它们全部丢掉 → 安装退出码 0，`node_modules` 里是源码壳。H-A / H-B 的"缺 typescript / 安装失败"在本机 profile 条件下**没有发生**。
+
 ---
 
 ## 7. 为什么恰好是"我们这个包"
@@ -436,6 +440,10 @@ dsh plugin install
 
 > 若不接受方向 D，退一步是让 `prepare` 在 pnpm 的构建沙箱里自足：把编译器从 `devDependencies` 挪成运行时可得（`dependencies.typescript` 或 vendor 一个 tsc），并让 `linkBundles()` 不依赖"父目录恰好叫 `node_modules`"。
 
+### 方向 E（最小仓库侧修法，§10 实测）
+
+在仓库根加一个 `.npmignore`，内容等于 `.gitignore` **去掉 `dist/` 那一行**。pnpm 的 packlist 在有 `.npmignore` 时就不再读 `.gitignore`，构建产物因此能进入 CAS、装进 `node_modules`。实测：profile 配置一行不改（沿用现有的 hashless `git+` allowBuilds 键），`pnpm update` 一次装出 16 个 `dist`。这是 §10 的推荐修法；方向 D（发 dist）仍然更彻底，但不再是唯一选择。
+
 ---
 
 ## 9. 想再确认第二道坎，抓这一次日志即可
@@ -468,16 +476,460 @@ grep -n "dsh-engineering-suite" ~/.dsh/profiles/tui/pnpm-lock.yaml | head -3    
 
 ---
 
-## 10. 验证与清理（AC-005）
+## 10. pnpm 12 与 git 依赖的 prepare：实测矩阵
+
+本节记录 mission `tmp-pnpm-12-git-prepare-install-20261202-145949` 的实测结果。它回答三个问题：pnpm 12 认可哪种 `allowBuilds` 键、`prepare` 到底有没有执行、以及**为什么执行了却仍然 0 个 dist**。§6 的推断在这一节被实测修正。
+
+环境：`pnpm 12.18.0`（native binary，`~/.nvm/versions/node/v24.18.0/bin/pnpm`）、`node v24.18.0`、`dsh 0.2.2-rc.5`、macOS arm64。实验全部在 `.tmp/pnpm-lab`，依赖固定为 `github:kovey/dsh-engineering-suite#03f295b4dbfa4b9f6d48b6f0be719a154f7dc629`（0.9.1），`nodeLinker: hoisted`，与 profile 的形状一致。场景日志在 `.tmp/pnpm-lab/logs/<scenario>.log`（实验目录已按 AC-004 清理，关键原文摘录如下）。
+
+### 10.1 结论先行
+
+1. **profile 现在的 `allowBuilds` 键是对的**：`'dsh-engineering-suite@git+https://github.com/kovey/dsh-engineering-suite.git': true` 能让 pnpm 真正执行 `prepare`（抓到 `prepare-install: 构建 16 个包…`）。名字形式、`github.com/owner/repo`、`onlyBuiltDependencies` 数组、`package.json#pnpm` 都不行；在 `github:`（tarball）依赖下，带 commit 的 `git+…#sha` 键也不匹配（dep path 是 codeload URL）。pnpm 自己 help 里的 codeload 精确 dep path 能命中，但它绑死 commit。
+2. **dist=0 的根因不是 allowBuilds，而是 packlist**：`prepare` 在临时 checkout 里成功构建了 16 个 `dist`，但 pnpm 把 prepared tree 重新打包进 CAS 前会跑 npm-packlist；仓库没有 `.npmignore`，packlist 于是读 `.gitignore`，而 `.gitignore` 第 2 行是 `dist/` → 16 个 `dist` 全部被过滤掉。装进 `node_modules` 的是一个源码壳。
+3. **`pnpm update` 与 `pnpm install` 的关键差别**：`dsh plugin update` 把参数原样转给 pnpm（= `pnpm update <pkg>`，见 §10.5）。实测 `pnpm update` **不会运行 root project 的 `postinstall`**（`postinstall_lines=0`），所以 profile 里"装完再构建"的 `postinstall` 在 update 时救不了场；`pnpm install` 才会跑它。这解释了为什么 11-17 的完整安装能看到 16 个 dist，而今天 14:52 的 update 之后是 0。
+4. **仓库侧修法（已实施，见 §10.11）**：在仓库根加 `.npmignore`，内容 = `.gitignore` 去掉 `dist/` 一行。实测在**不改 profile** 的情况下，`pnpm update` 一次装出 **16 个 dist**（`clone-real-fixed` / `update-fixed` 场景），prepare 输出仍然可见。
+5. **"完全不改 profile"的极限**：做不到"既在安装期构建、又不需要任何 profile 授权"。pnpm 12 默认拒绝构建脚本；实测在 `.npmignore` 已修好的仓库上，去掉 `allowBuilds` 仍然 `ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED`，不会静默降级。Zero-profile-config 的唯一路径是**不需要 prepare**（把 dist 放进发行物/提交进仓库），这与"仓库不发布 dist"的目标冲突。正确目标是：profile 保留一条 `allowBuilds`（现状已有），仓库用 `.npmignore` 消除丢件的第二道坎。
+
+### 10.2 装置与判据
+
+每个场景一个目录，最小复现文件：
+
+```jsonc
+// .tmp/pnpm-lab/<scenario>/package.json
+{
+  "name": "lab",
+  "private": true,
+  "dependencies": {
+    "dsh-engineering-suite": "github:kovey/dsh-engineering-suite#03f295b4dbfa4b9f6d48b6f0be719a154f7dc629"
+  }
+}
+```
+
+```yaml
+# .tmp/pnpm-lab/<scenario>/pnpm-workspace.yaml
+packages:
+  - '.'
+nodeLinker: hoisted
+# ……本场景追加的 allowBuilds / onlyBuiltDependencies / strictDepBuilds 等
+```
+
+运行：
+
+```console
+$ cd .tmp/pnpm-lab/<scenario>
+$ CI=1 pnpm install --store-dir ../store
+```
+
+判据（严格按任务要求）：
+
+- **prepare 执行**：输出里出现 `prepare-install: 构建 16 个包…`（该脚本只有 16 个包全部编译成功才打印这一行；失败会打印 `构建失败` / `找不到 typescript` 并以非 0 退出）。
+- **产物就位**：`ls -d node_modules/dsh-engineering-suite/packages/*/dist | wc -l` = 16。
+- 两者都满足才算"一次装好"；只有其一是"执行了但白干"或"没执行"。
+
+为了让每个场景都真的重新 prepare，每次运行前删 `node_modules`、`pnpm-lock.yaml` 和 store 的 `v11/index.db*`。原因：store 的 index 记住"这个 git 包已 prepare 过"，实测第二次 `pnpm install --force` **不会**重跑 prepare（见 §10.9）。
+
+### 10.3 主矩阵：allowBuilds 键形式
+
+| # | 配置（原文） | 退出码 | prepare 输出 | dist | 判读 |
+|---|--------------|--------|--------------|------|------|
+| 1 | 无 `allowBuilds`（对照） | 1 | 无 | 0 | `ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED`，安装直接失败 |
+| 2 | `allowBuilds: { dsh-engineering-suite: true }` | 1 | 无 | 0 | 名字形式不能放行 git 制品（策略要求 registry 形状的 semver 身份） |
+| 3 | `allowBuilds: { 'dsh-engineering-suite@git+https://github.com/kovey/dsh-engineering-suite.git': true }`（**profile 现状**） | 0 | **有** | **0** | allowBuilds 已命中、prepare 已执行；dist 被 packlist 丢掉 |
+| 4 | `allowBuilds: { 'github.com/kovey/dsh-engineering-suite': true }` | 1 | 无 | 0 | 不是 pnpm 识别的键形 |
+| 5 | `onlyBuiltDependencies: [dsh-engineering-suite]` | 1 | 无 | 0 | pnpm 12 下不能放行 git 的 prepare |
+| 6 | `onlyBuiltDependencies: ['dsh-engineering-suite@git+https://github.com/kovey/dsh-engineering-suite.git']` | 1 | 无 | 0 | 数组元素不做 dep-path 匹配，仍不放行 |
+| 7 | `onlyBuiltDependencies: ['dsh-engineering-suite@https://codeload.github.com/kovey/dsh-engineering-suite/tar.gz/03f295b…']` | 1 | 无 | 0 | 同上 |
+| 8 | `pnpm.onlyBuiltDependencies` 写进 `package.json` | 1 | 无 | 0 | pnpm 11 起不再读 `package.json#pnpm` 的构建设置 |
+| 9 | `allowBuilds: { 'dsh-engineering-suite@git+https://github.com/kovey/dsh-engineering-suite.git#03f295b…': true }` | 1 | 无 | 0 | 本实验是 `github:` tarball：dep path 是 codeload URL，带 hash 的 git+ 键匹配不上 |
+| 10 | `allowBuilds: { 'dsh-engineering-suite@https://codeload.github.com/kovey/dsh-engineering-suite/tar.gz/03f295b…': true }`（pnpm help 原文） | 0 | **有** | **0** | 精确键命中；dist 仍丢 |
+| 11 | `dangerouslyAllowAllBuilds: true` | 0 | **有** | **0** | 全部放行；dist 仍丢 |
+| 12 | `allowBuilds: { 'dsh-engineering-suite@0.9.1': true }` | 1 | 无 | 0 | 版本键只对 registry semver 生效 |
+| 13 | `strictDepBuilds: false` + 无 `allowBuilds` | 1 | 无 | 0 | 12 下该开关不能把 git prepare 的拒绝降级成警告 |
+| 14 | clone 依赖 `git+https://github.com/kovey/dsh-engineering-suite.git#03f295b…` + 场景 3 的键 | 0 | **有** | **0** | clone fetcher 同样走 packlist，症状一致 |
+| 15 | **修复后**：clone 同一仓库，但依赖仓库新增 `.npmignore`（= `.gitignore` 去掉 `dist/`） | 0 | **有** | **16** | 仓库侧修复生效 |
+
+pnpm 12 在本实验中**真正能放行**的只有下面两条形式（都必须写在 `pnpm-workspace.yaml`；`package.json#pnpm` 自 v11 起不读）：
+
+```yaml
+allowBuilds:
+  # 推荐：hashless git repo key，跨 commit 稳定；对 github: tarball 与 git+ clone 都生效
+  'dsh-engineering-suite@git+https://github.com/kovey/dsh-engineering-suite.git': true
+  # pnpm help 原文（精确 tarball dep path）：能命中，但升级 commit 后即失配
+  'dsh-engineering-suite@https://codeload.github.com/kovey/dsh-engineering-suite/tar.gz/03f295b4dbfa4b9f6d48b6f0be719a154f7dc629': true
+```
+
+注意：**这两条只解决"允许构建"**；在本仓库当前没有 `.npmignore` 的情况下，即使 allowBuilds 命中，dist 仍会被 packlist 丢掉（见 §10.5.2）。
+
+### 10.4 主矩阵：机制验证（update / postinstall / 生命周期）
+
+| # | 场景 | 配置 | 退出码 | prepare/postinstall | dist | 判读 |
+|---|------|------|--------|---------------------|------|------|
+| 16 | 未修复仓库 + profile 式 `postinstall`，跑 `pnpm install` | allowBuilds 现状键 | 0 | 有 + postinstall 有 | 16 | 完整安装时 profile 的 `postinstall` 会就地补建 dist |
+| 17 | 未修复仓库，跑 `pnpm update`（= `dsh plugin update`） | allowBuilds 现状键 | 0 | 有，postinstall **无** | **0** | 真实故障复现：prepare 成功、dist 0、退出 0 |
+| 18 | 修复后仓库，跑 `pnpm update` | allowBuilds 现状键 | 0 | 有，postinstall **无** | **16** | 仓库侧修复让 update 一次到位 |
+| 19 | 修复后仓库 + 无 `allowBuilds` | 无 | 1 | 无 | 0 | `.npmignore` 不能绕过构建授权 |
+| 20 | 本地 git 探针 A：只有 `.gitignore: dist/` | allowBuilds hashless 键 | 0 | prepare 有 | 0 | 最小复现“执行了但产物被过滤” |
+| 21 | 本地 git 探针 B：同一 `.gitignore` + `.npmignore` | allowBuilds hashless 键 | 0 | prepare 有 | 1 | `.npmignore` 保留产物 |
+| 22 | 本地 git 探针 C：无 prepare，只有 `postinstall` | allowBuilds hashless 键 | 0 | 依赖 postinstall 在链接后就地跑 | 1 | preinstall/postinstall 走“依赖构建脚本”通道 |
+| 23 | 同 C，但无 `allowBuilds`（默认严格） | 无 | 1 | 无 | 0 | `ERR_PNPM_IGNORED_BUILDS` |
+| 24 | 同 C，无 `allowBuilds` + `strictDepBuilds: false` | 无 | 0 | 无 | 0 | 只警告 `Ignored build scripts: …`，静默留下空壳 |
+| 25 | 本地 git 探针 D：无 prepare，只有 `preinstall` | allowBuilds hashless 键 | 0 | 依赖 preinstall 在链接后就地跑 | 1 | 与 postinstall 同通道 |
+
+### 10.5 输出摘录
+
+#### 10.5.1 所有未命中形式：同一个错误
+
+场景 1、2、4–9、12、13、19 的失败输出一致（只有 key 不同）：
+
+```console
+Progress: resolved 1, reused 0, downloaded 0, added 0
+Error: ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED
+
+  × installing dependencies
+  ╰─▶ The git-hosted package "dsh-engineering-suite@0.9.1" needs to execute
+      build scripts but is not in the "allowBuilds" allowlist.
+  help: Add the package to "allowBuilds" in your project's pnpm-workspace.yaml
+        to allow it to run scripts. For example:
+        allowBuilds:
+          dsh-engineering-suite@https://codeload.github.com/kovey/dsh-
+        engineering-suite/tar.gz/03f295b4dbfa4b9f6d48b6f0be719a154f7dc629:
+        true
+```
+
+help 给的是 **codeload tarball URL + commit**（`github:` 依赖在 pnpm 12 里按 tarball 下载，不是 clone），不是 profile 里那条 hashless `git+` 键；两种都能命中（匹配规则见 §10.6），但 help 的键每次升级 commit 都要改。
+
+#### 10.5.2 键命中时 prepare 确实执行
+
+场景 3（profile 现状键，`github:` tarball）：
+
+```console
+.../T/.tmp8cd5tu pnpm-install: . prepare$ node scripts/prepare-install.mjs
+.../T/.tmp8cd5tu pnpm-install: . prepare: prepare-install: 构建 16 个包（编译器 node_modules/typescript/bin/tsc，内部链接 225 条）
+.../T/.tmp8cd5tu pnpm-install: . prepare: Done
+...
++ dsh-engineering-suite 0.9.1
+Done in 16.1s using pnpm v12.18.0
+### exit=0
+
+$ ls -d node_modules/dsh-engineering-suite/packages/*/dist | wc -l
+0
+```
+
+"构建 16 个包"和"0 个 dist"同时出现，就是第二道坎的形状。场景 10（codeload 精确键）、11（allow all）、14（clone）的输出形状完全相同。
+
+#### 10.5.3 packlist 直接证据：同一条命令，`.gitignore` vs `.npmignore`
+
+`pnpm pack` 与 git/tarball fetcher 用的是同一个 `pnpm_fs_packlist::packlist`。用一个复制了本仓库真实 `.gitignore` 的探针目录（放了 `packages/dsh-eng-core/dist/{index.js,extra.json}`；第一次 pack 时目录里只有 `index.ts`，之后才补 `src.js` 与 `node_modules` 夹具）：
+
+```console
+# 只有 .gitignore（.gitignore 第 2 行是 dist/）
+$ pnpm pack --ignore-scripts --pack-destination ../out-without
+Tarball Contents
+package.json
+packages/dsh-eng-core/index.ts
+pnpm-workspace.yaml
+
+# 加 .npmignore（内容 = .gitignore 去掉 dist/ 行）
+$ pnpm pack --ignore-scripts --pack-destination ../out-with
+Tarball Contents
+package.json
+packages/dsh-eng-core/dist/extra.json
+packages/dsh-eng-core/dist/index.js
+packages/dsh-eng-core/index.ts
+packages/dsh-eng-core/src.js
+pnpm-workspace.yaml
+```
+
+空的 `.npmignore` 也能救回 dist，但会漏进嵌套 `node_modules`（packlist 只强制跳过**顶层** `node_modules`）：
+
+```console
+# 空 .npmignore + packages/dsh-eng-core/node_modules/nested-leak.js
+Tarball Contents
+...
+packages/dsh-eng-core/node_modules/nested-leak.js
+...
+```
+
+所以推荐的是"镜像 `.gitignore` 去掉 `dist/`"，不是空文件。
+
+#### 10.5.4 本地 git 探针 A/B：prepare 成功 ≠ 产物保留
+
+```console
+# repo-a：只有 .gitignore（dist/）
+... npm-install: > probe-a@1.0.0 prepare
+... npm-install: probe-a: build finished, wrote dist/out.mjs
+安装后的文件：package.json scripts/build.mjs src/index.mjs     # dist 不在
+
+# repo-b：.gitignore 相同 + .npmignore: node_modules/
+... npm-install: > probe-b@1.0.0 prepare
+... npm-install: probe-b: build finished, wrote dist/out.mjs
+安装后的文件：dist/out.mjs package.json scripts/build.mjs src/index.mjs
+```
+
+#### 10.5.5 `pnpm update` 复现真实故障（场景 17）
+
+从 0.9.0 升到 0.9.1，`allowBuilds` 现状键：
+
+```console
+.../T/.tmpfbzWjY pnpm-install: . prepare$ node scripts/prepare-install.mjs
+.../T/.tmpfbzWjY pnpm-install: . prepare: prepare-install: 构建 16 个包（编译器 node_modules/typescript/bin/tsc，内部链接 225 条）
+.../T/.tmpfbzWjY pnpm-install: . prepare: Done
+...
+- dsh-engineering-suite 0.9.0
++ dsh-engineering-suite 0.9.1
+Done in 15.2s using pnpm v12.18.0
+### exit=0
+
+$ ls -d node_modules/dsh-engineering-suite/packages/*/dist | wc -l
+0
+$ grep -c 'postinstall:' logs/update-probe-update.log
+0
+```
+
+同一个仓库先跑 `pnpm install`（场景 16），profile 式 `postinstall` 会跑：
+
+```console
+. postinstall$ node node_modules/dsh-engineering-suite/scripts/prepare-install.mjs
+. postinstall: prepare-install: 构建 16 个包（编译器 ../typescript/bin/tsc，内部链接 240 条）
+. postinstall: prepare-install: profile 软链 16 条
+```
+
+#### 10.5.6 修复后 `pnpm update`（场景 18）
+
+```console
+.../T/.tmpXdbzPS pnpm-install: . prepare: prepare-install: 构建 16 个包（编译器 node_modules/typescript/bin/tsc，内部链接 225 条）
+...
+- dsh-engineering-suite 0.9.0
++ dsh-engineering-suite 0.9.1
+Done in 11.3s using pnpm v12.18.0
+### exit=0   dist=16   postinstall_lines=0
+```
+
+#### 10.5.7 preinstall / postinstall 探针（场景 22–25）
+
+```console
+# probe-c：无 prepare，只有 postinstall，有 allowBuilds
+node_modules/probe-c postinstall$ node scripts/build.mjs
+node_modules/probe-c postinstall: probe-c: postinstall build finished, wrote dist/out.mjs
+安装后：node_modules/probe-c/dist/out.mjs 存在
+
+# probe-c 无 allowBuilds（默认严格）
+Error: ERR_PNPM_IGNORED_BUILDS
+  ╰─▶ Ignored build scripts: probe-c@git+file:///…/repo-c#23add550…
+  help: Run "pnpm approve-builds" to pick which dependencies should be allowed to run scripts.
+### exit=1
+
+# probe-c 无 allowBuilds + strictDepBuilds: false
+Ignored build scripts: probe-c@git+file:///…/repo-c#23add550….
+Done in 193ms using pnpm v12.18.0
+### exit=0；安装后 dist 不存在（静默空壳）
+
+# probe-d：无 prepare，只有 preinstall，有 allowBuilds
+node_modules/probe-d preinstall$ node scripts/build.mjs
+node_modules/probe-d preinstall: probe-d: preinstall build finished, wrote dist/out.mjs
+安装后：node_modules/probe-d/dist/out.mjs 存在
+```
+
+结论：git 依赖的 `preinstall` / `postinstall` **不会**在 fetch/prepare 阶段自动跑；它们是"依赖构建脚本"，在链接之后按 `allowBuilds` 政策执行。`prepare` 则是在 fetch 阶段执行，但同样要 `allowBuilds` 放行。**没有任何脚本能在不授权的情况下自动产生产物。**
+
+### 10.6 机制：pnpm 12 的源码链路
+
+（源码取自 pnpm 仓库 tag `v12.18.0`；本地二进制是 native，字符串与源码行号对得上。）
+
+- `pnpm/crates/git-fetcher/src/prepare_package.rs`
+  - `:100-114`：git 包有非空 `prepare`（或需要 prepublish）时进入构建判定；`allowBuild` 返回 `None` → `PreparePackageError::NotAllowed`（`ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED`）。
+  - `:428-449`：被检查的键是 `format!("{name}@{pkg_resolution_id}")`，其中 `pkg_resolution_id` 是裸的 `git+…#<commit>` 或 tarball URL；help 里的示例就是这个键。
+- `pnpm/crates/deps-restorer/src/build_modules/allow_build_policy.rs`
+  - `:164-206`：`check()` 先看精确 dep path / hashless git repo key；name-only 规则额外要求版本能解析成 semver（因此 `dsh-engineering-suite: true` **按设计**不能放行 git 制品）。
+  - `:340-450`：`BuildKeys` 把无 `#` 的 `name@git+…` 归类为 git repo key；`git_repo_allow_build_key_from_dep_path` 在匹配前砍掉 `#commit`；codeload tarball URL 会被归一化成同一个 `name@git+https://…git` 键（`git_hosted_tarball_repo_url`）。
+  - pnpm CHANGELOG `12.0.0-beta.1` 条目原文：allowBuilds entries can now approve git-hosted packages that pnpm downloads as a tarball … by their repository URL without the resolved commit hash。
+- `pnpm/crates/git-fetcher/src/tarball_fetcher.rs:64-124`：materialize tarball → `prepare_package` → `packlist_of(&prepared.pkg_dir)` → `import_into_cas`。**prepare 的产物在这里被重新筛选。**
+- `pnpm/crates/git-fetcher/src/fetcher.rs:100-143`：clone 路径完全相同的 `prepare_package` + `packlist_of`。
+- `pnpm/crates/fs-packlist/src/ignore_walk.rs:325-333`：`read_dir_rules` 优先 `.npmignore`，只有没有它时才读 `.gitignore`。
+- `@deepseek-ai/dsh-plugin-manager/src/operations.ts:386`：`execa('pnpm', [...options.args ?? [], ...args…])`——`dsh plugin` 不改写参数，`dsh plugin update dsh-engineering-suite` 就是 `pnpm update dsh-engineering-suite`。`@deepseek-ai/dsh@0.2.2-rc.5` 的 CLI 只在 pnpm **非 0** 退出时打印 allowBuilds 提示（`lib/plugin-DC80YBt4.js:98`），所以场景 17 这种"退出 0、产物为空"不会触发任何提示。
+
+因果链：
+
+1. `dsh plugin update dsh-engineering-suite` → `pnpm update dsh-engineering-suite`。
+2. pnpm 解析 `github:kovey/dsh-engineering-suite` 到 codeload tarball（03f295b）；`allowBuilds` 的 hashless `git+` 键命中。
+3. pnpm 在临时目录展开 tarball、跑 `<pm> install`，触发包的 `prepare`；`prepare-install.mjs` 在临时目录里成功构建 16 个 `dist`（日志证据见 §10.5.2）。
+4. pnpm 对 prepared tree 跑 `packlist`；仓库没有 `.npmignore`，于是读 `.gitignore`，`dist/` 被排除 → 进入 CAS 的文件集里没有 `dist`。
+5. pnpm 链接这个源码壳；`pnpm update` 不执行 root `postinstall` → 安装结束、退出 0、`dist=0`。
+6. 用户手动 `node node_modules/dsh-engineering-suite/scripts/prepare-install.mjs` 在**真实安装位置**重建 16 个 dist（profile mtime 也支持这条时间线：包目录 14:52:37，dist 14:57:34）。
+7. 仓库加 `.npmignore`（去掉 `dist/` 规则）后，第 4 步不再丢件，第 5 步直接得到 16 个 dist，无需第 6 步。
+
+真实 profile 的只读核对（未修改）：`pnpm-lock.yaml` 的依赖版本是 `https://codeload.github.com/kovey/dsh-engineering-suite/tar.gz/03f295b…`；`node_modules/dsh-engineering-suite` mtime `2026-12-02T14:52:37`，`packages/*/dist/index.js` mtime `2026-12-02T14:57:34`——与"update 装源码壳、5 分钟后手工补建"完全一致。
+
+### 10.7 仓库侧修法（推荐；已实施，见 §10.11）
+
+在仓库根新增 `.npmignore`，内容等于 `.gitignore` 去掉 `dist/` 一行：
+
+```bash
+# 生成一次，提交上库
+sed '/^dist\/$/d' .gitignore > .npmignore
+```
+
+文件内容（当前 `.gitignore` 的镜像，示意）：
+
+```gitignore
+node_modules/
+*.log
+.tmp/
+coverage/
+/.dsh/memory/
+/.dsh/chat-interaction/
+/.dsh/engineering-suite/missions/
+/.dsh/engineering-suite/specs/
+/.dsh/engineering-suite/audit/
+/.dsh/engineering-suite/state/
+/.dsh/engineering-suite/kb/
+/.dsh/engineering-suite/deploy/
+/.dsh/engineering-suite/interaction/
+/.dsh/engineering-suite/coverage/
+/.dsh/engineering-suite/worktrees/
+/.dsh/engineering-suite/*.jsonl
+```
+
+为什么有效：packlist 在包根看到 `.npmignore` 就不再使用 `.gitignore`；`dist/` 不在规则里，`packages/*/dist` 因此进入 CAS 并出现在 `node_modules`。`.gitignore` 保持不动，`dist/` 仍然不进 git。
+
+验证（全部在 `.tmp`）：
+
+- 场景 15/18：把本仓库 clone 到 `.tmp`、加 `.npmignore`、提交，用 `git+file://…` 依赖；`pnpm install` 与 `pnpm update` 都得到 **16 个 dist**，且 update 场景 `postinstall_lines=0`。
+- 场景 20/21：最小 git 探针同样从 0 → 1。
+- 场景 10.5.3：`pnpm pack` 的文件清单从"无 dist"变为"有 dist"。
+
+维护约束：
+
+- `.npmignore` 会**取代** `.gitignore` 成为 packlist 的规则源；以后任何"既要 git 忽略、也要安装时排除"的规则要同时写进两个文件。只写 `.gitignore` 的规则对安装不再生效。
+- `.npmignore` 自身不会被装进包（packlist 默认排除），无需担心泄漏。
+- 发布/打包仍然以 `.npmignore` 决定内容；这与"仓库不提交 dist"不冲突（dist 在 prepare 时生成）。
+
+落地顺序：
+
+1. 提交并推送 `.npmignore` 到 `main`（profile 的 spec 是 `github:kovey/dsh-engineering-suite`，跟 `main` HEAD；若 profile 的 lockfile 钉在旧 commit，下一次 update 会重新解析到新 commit）。
+2. profile 的 `allowBuilds` **保持现状**（hashless `git+` 键），不要改成 help 里那条带 commit 的精确键——后者每次升级都会失配。
+3. 运行 `dsh plugin update dsh-engineering-suite`（包名，不是 `kovey/...` 仓库路径；见 §5/§8）。
+4. profile 现有 `postinstall` 可以保留：它负责在**完整 install**时创建顶层 bundle 软链；但 update 时它不跑，所以不能作为唯一保障。修复后的 update 不依赖它来产生 dist。
+
+### 10.8 "完全不改 profile"的极限
+
+| 方案 | 需要 profile 改动？ | 实测/结论 |
+|------|---------------------|-----------|
+| `.npmignore` + 现有 allowBuilds 键 | **不需要**（现状已够） | `pnpm update` 后 dist=16（场景 18） |
+| `.npmignore` + 没有 allowBuilds | 需要加键 | `ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED`（场景 19）——仓库不能自行批准 |
+| 把构建挪到 `preinstall`/`postinstall` | **仍然需要** allowBuilds | 有键：就地构建成功（22/25）；无键：`ERR_PNPM_IGNORED_BUILDS`（23），或 `strictDepBuilds:false` 下静默空壳（24） |
+| 把 `dist/` 提交进仓库、删掉 `prepare` | 不需要（没有构建脚本） | 唯一真正零配置路径，但与"仓库不发布 dist"的目标冲突 |
+
+因此，"不发布 dist + 一次 `dsh plugin update` 装好"这两个条件下的**唯一可行路径**是：
+
+> **profile 保留一条 `allowBuilds`（现状已有，hashless `git+` 形式）+ 仓库根加 `.npmignore`（镜像 `.gitignore` 去掉 `dist/`）。**
+
+仓库侧的极限是**让产物不被丢掉**，不是**自行授权构建**。若坚持连 `allowBuilds` 都不要，则只能选择"发行物自带 dist"（方向 D）或另一套不需要安装期构建的加载机制；pnpm 12 的默认拒绝是安全策略，`package.json#pnpm` 自 v11 起不被读取，`onlyBuiltDependencies` 的 name 列表也无法表达 git 制品身份（实测 #5–#8 全部失败）。
+
+### 10.9 未覆盖 / 风险
+
+1. **tarball 路径 + `.npmignore` 没有做 GitHub 端到端验证**（不能为实验往仓库推提交）。证据链是：tarball 路径的 prepare 已实测执行（场景 3）、tarball/clone 两个 fetcher 调用同一个 `packlist_of`（源码 §10.6）、`pnpm pack` 用本仓库真实 `.gitignore` 证明过滤行为、clone 路径端到端证明 `.npmignore` 修复。剩余风险是 GitHub codeload tarball 必须包含被跟踪的 `.npmignore`——它是普通文本文件，按 git 语义会被包含。
+2. **`pnpm install --force` 不会重跑 prepare**：实测第二次 `--force` 只用了 6.2s、没有 prepare 行；实验里用删除 store `v11/index.db*` 强制重来。实际升级时新 commit 会产生新的 package id，不受影响；但若要在同一 commit 上重测修复，需要清 store 或换 store。
+3. **顶层 bundle 软链**：`prepare-install.mjs` 的 `linkBundles()` 只在父目录 basename 为 `node_modules` 时才创建 `node_modules/dsh-spec-gate` 等软链；fetcher 的临时目录不满足，所以 pnpm 本身不会创建它们。完整 `pnpm install` 会跑 profile `postinstall` 创建（16 条）；`pnpm update` 不跑，依赖上一次安装留下的软链。若有人清空 `node_modules` 后只跑 `dsh plugin update`，dist 虽在、顶层软链可能缺失——这种场景应先 `dsh plugin install` 或保留 profile 的 `postinstall`。
+4. **`onlyBuiltDependencies` 对 registry 包的语义没有穷举**：本节只证明它不能放行本 git 依赖的 prepare（名字、git+ URL、codeload URL 三种写法都失败），没有否定它作为 registry 包的 name 列表仍被配置层接受。
+5. **dsh 服务路径未实测**：只核对了 `dsh plugin` CLI 的参数透传（`operations.ts:386`）与错误提示（`plugin-DC80YBt4.js:98`）；dsh 的 service/工具调用路径可能额外有审批流程，未在本节覆盖。
+6. **版本绑定**：全部实测在 pnpm 12.18.0 / dsh 0.2.2-rc.5。若 dsh 运行时换用 pnpm 10/11，`allowBuilds` 的 tarball hashless 匹配行为不同（pnpm 12.0.0-beta.1 才加入），需要重跑矩阵。
+7. **边界与清理**：全程只写 `.tmp/**` 与 `docs/**`；`~/.dsh/profiles/**` 只读（hash 见 §10.10），未提交 git。实验目录已删除，只保留 `.tmp/pnpm-lab/store` 供复用。
+
+### 10.10 本轮边界核对（AC-004）
+
+真实 profile 只读核对（未写入）：
+
+```console
+$ shasum -a 256 ~/.dsh/profiles/tui/package.json ~/.dsh/profiles/tui/pnpm-workspace.yaml ~/.dsh/profiles/tui/pnpm-lock.yaml
+656aaca45ffdc8699103c71e5736be908e8336aa99e6d9b012ad8834f3343be4  package.json
+5391594c6c9241280f64915c6cbb2498862e29f20bdba1eaf28a912a1225e9b3  pnpm-workspace.yaml
+1ddc872e7cc480b1bb472e997d2101fb2becb49a62afc760056305e7f544b77e  pnpm-lock.yaml
+
+$ stat -f '%Sm %N' -t '%Y-%m-%dT%H:%M:%S' ~/.dsh/profiles/tui/{package.json,pnpm-workspace.yaml,pnpm-lock.yaml}
+2026-11-17T17:57:51 package.json
+2026-11-18T09:43:38 pnpm-workspace.yaml
+2026-12-02T14:52:37 pnpm-lock.yaml
+```
+
+`package.json` / `pnpm-workspace.yaml` 的 mtime 仍是任务开始前的时间；`pnpm-lock.yaml` 的 14:52:37 是任务开始前（14:59）就存在的最近一次 update 痕迹。实验目录 `.tmp/pnpm-lab` 已按 AC-004 删除，只保留 `store/`。
+
+### 10.11 仓库侧修法已实施（2026-12-02）
+
+§10.7 的"推荐"已经落地成仓库改动，不再是建议。mission `npmignore-gitignore-dist-pnpm-pr-20261202-154003`。
+
+**改动**：仓库根新增 `.npmignore`，内容 = `.gitignore` 去掉 `dist/` 一行：
+
+```bash
+sed '/^dist\/$/d' .gitignore > .npmignore
+```
+
+核对（三条都通过）：
+
+```console
+$ grep -n 'dist' .npmignore ; echo "exit=$?"
+exit=1                         # 没有任何排除 dist 的行
+$ diff <(sed '/^dist\/$/d' .gitignore) .npmignore && echo DIFF-EMPTY
+DIFF-EMPTY                     # 与 .gitignore 的唯一差异就是 dist/ 那一行
+$ grep -nE '^(node_modules/|\*\.log|\.tmp/|coverage/)' .npmignore
+1:node_modules/
+2:*.log
+3:.tmp/
+6:coverage/
+```
+
+`node_modules/`、`.tmp/`、`coverage/`、`*.log` 与 `.dsh/` 的运行时子目录（`missions/`、`specs/`、`state/`、`kb/`…）
+仍然被排除；`/.dsh/` 下**已提交的配置**（信任根，约 135 KB）与改动前一样照常进包。`.gitignore` 一字未改，
+`dist/` 仍然不进 git。
+
+**打包验证**（`pnpm pack` 走的是与 fetcher 同一个 packlist）：
+
+```console
+$ pnpm pack --pack-destination .tmp/pack
+# 本次实测的输出目录是 docs/.pack-verify（该 mission 的文件边界不含 .tmp），验证后已删除
+$ tar -tzf .tmp/pack/dsh-engineering-suite-0.9.1.tgz | grep -cE '^package/packages/[^/]+/dist/index\.js$'
+16
+$ tar -tzf .tmp/pack/dsh-engineering-suite-0.9.1.tgz | grep -c 'node_modules'
+0
+$ tar -tzf .tmp/pack/dsh-engineering-suite-0.9.1.tgz | wc -l
+1733
+$ stat -f '%z' .tmp/pack/dsh-engineering-suite-0.9.1.tgz
+4687632
+```
+
+读数（`tar -tvzf` 逐条求和）：
+
+| 指标 | 值 |
+|------|-----|
+| tarball 体积 | **4,687,632 B（≈4.47 MiB）** |
+| 条目数 | 1733（无 `.npmignore` 时同口径只有 541 条：差的就是 1192 个 `dist` 文件） |
+| `packages/*/dist/index.js` | **16**（16 个包各一个） |
+| `packages/*/dist/` 文件数 | 1192（去包解压共 8,799,444 B，其中 `.map` 3,250,670 B） |
+| `node_modules` 条目 | **0** |
+| `.tmp` 条目 | **0** |
+| 无 dist 的同文件集对照 tarball | 2,672,640 B（`dist` 之外的文件原样重打一遍） |
+| `.npmignore` 自身 | 不在包里（packlist 默认排除） |
+
+⚠️ 计数要带锚点：`grep -c 'packages/[^/]*/dist/index.js'` 会连同一目录下的 16 个 `index.js.map`
+一起数成 **32**，看起来像"多了一倍"。用 `grep -cE '^package/packages/[^/]+/dist/index\.js$'`。
+
+`pnpm pack --dry-run --json` 的文件清单与上表一致（1733 条、16 个 `dist/index.js`、0 条 `node_modules`），
+所以这不是某一次打包的偶然。
+
+---
+
+## 11. 验证与清理（AC-005）
+
+> 本节是**上一轮**（"更新命令目标写错"那次 mission）的清理记录，保留作历史；2026-12-02 这次 pnpm 实验的边界核对与清理见 §10.10。
 
 - 真实 profile：诊断前后 `package.json` / `pnpm-workspace.yaml` / `pnpm-lock.yaml` 的 sha256 完全一致（§1），mtime 仍是 `11-17T17:57:51` / `11-18T09:43:38` / `11-25T20:08:15`；`node_modules` 未改动（只做了 `ls`/`stat`/`grep`/读取）。
 - 未执行真实安装、未执行任何构建：五次 pnpm 调用全部带 `--lockfile-only`，`node_modules` 从未生成。
 - `.tmp` 下的复现目录（`update-probe` / `probe-targeted` / `probe-install` / `probe-badarg` / `pnpm-store` / `logs` / 两个一次性脚本 / 指纹文件）在报告完成后已删除，`.tmp` 只剩诊断前就存在的 `npmcache`。
 
-## 11. 未覆盖 / 风险
+## 12. 未覆盖 / 风险
 
-1. **第二道坎（§6）未实证**：受"不安装、不编译"约束，H-A / H-B 只能靠代码与时间线推断。§9 的一次抓取即可补齐。
+1. ~~**第二道坎（§6）未实证**~~：**2026-12-02 已由 §10 实测**。结论：pnpm 12 会执行 `prepare`，但 packlist 会按 `.gitignore` 丢掉 `dist/`；`pnpm update` 不跑 root `postinstall`。本节其余条目是上一轮受"不安装、不编译"约束时留下的，保留作历史记录。
 2. **11-13 那 5 次 exit 1 的具体错误文本已不可得**：日志只留了 execa 的 `shortMessage`（`Command failed with exit code 1: …`），pnpm 自己的输出没被采集。当时用的 pnpm 版本也不是现在的 12.18.0，所以"为什么 exit 1"无法 100% 复原——但**参数写错这一点是确定的**，且用今天的 pnpm 已能复现"不升级"的结果（§3.3）。
-3. **`allowBuilds` 的键匹配规则读不到源码**：pnpm 12 的可执行体是原生二进制（`pnpm/bin/pnpm.mjs` 只是下载器），所以"这条键到底匹不匹配"没有直接证据。
+3. ~~**`allowBuilds` 的键匹配规则读不到源码**~~：**2026-12-02 已补**：本地二进制是 native，但上游 `pnpm` 仓库 `v12.18.0` 的 Rust 源码可读，键匹配规则见 §10.6；并用 §10.3/§10.4 的二十余个场景做了实测。
 4. **`v0.9.1` tag ≠ `main` HEAD**（§2）：若将来想按 tag 装，spec 要写成 `github:kovey/dsh-engineering-suite#semver:^0.9.1` 之类；现在的裸 spec 永远跟 `main` HEAD，与 tag 无关。
 5. **其它三个"没变化"不等于探针没生效**：它们本就钉在远端 `main` HEAD（§2），本次无法构造"另外三个前进"的对照。
