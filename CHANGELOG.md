@@ -1,5 +1,26 @@
 ## [未发布]
 
+### 修复 · 打回理由是人的：卡片 > 追问 > 送审说明，且标明来源（`dsh-spec-gate`）
+
+真实故障（2026-12-02）：一次打回的记录里写的是**送审说明**（模型写的"可以批了"），人打回时的理由丢失。
+原因在 `packages/dsh-spec-gate/src/tools.ts`：`refusalForDecision` 传的是 `decision.note ?? note`，第二个 `note`
+是 `spec_approve` 调用方（模型）写的送审说明，而 `handleRejection` 用 `note ?? 追问` 取值——送审说明几乎每轮
+都存在，于是"已有理由"成立，追问被跳过；当卡片输入没随决定回来时（本机 nvim-tui 把输入框文字当普通消息排队），
+记录里留下的就是模型自己的话，`spec_status` 还把它标成"人工意见"。
+
+- **三源优先级（AC-001 / AC-002，新模块 `packages/dsh-spec-gate/src/rejection-note.ts`）**：`card`（审阅卡片里人
+  输入的 `decision.note`）→ `asked`（打回后"要改什么"的追问回答）→ `submitter`（`spec_approve` 的 note）。**送审
+  说明不再短路追问**：只有卡片 note 才跳过追问；追问通道不存在 / 返回空 / 抛错一律按"没有回答"处理，回退到送审
+  说明，且**打回本身照常生效**（追问不能变成打回的前置条件）。
+- **来源标记（AC-003）**：`store.recordApproval` 在同一条 approval 记录里写 `noteSource: 'card' | 'asked' | 'submitter'`
+  （与 note 同时写，无 note 则不写）；`spec_approve` 的返回文案与 `spec_status` 的 `审批记录` 行都渲染来源——
+  「人工意见：…（来源：审批卡片输入）」「人工意见：…（来源：打回后的追问回答）」，回退时是
+  「送审说明：…（来源：送审时的说明，不是人工意见）」。没有来源的旧记录照旧渲染 `；人工意见：…`，不猜。
+- **回归（AC-004）**：`packages/dsh-spec-gate/test/spec-gate.test.ts` 新增 TC-3901..TC-3905（卡片优先且不追问 /
+  追问回答优先于送审说明 / 空回答、抛错、无通道三种回退 / 三者皆无 / 抛错不阻断打回）；既有用例的断言没有放宽
+  或删除（只在"无 note"的回归用例上追加了"不得写 `noteSource`"的断言，两处 `人工意见：<note>` 断言按前缀匹配
+  仍然成立）。`bash scripts/verify.sh --quiet` 与 `bash scripts/standards-check.sh --quiet` 全绿。
+
 ### 修复 · 让 `dsh plugin update` 一次装出 dist（`.npmignore`）
 
 真实故障（诊断见 `docs/PLUGIN-UPDATE-DIAGNOSIS.md` §10）：`dsh plugin update` 升到新 commit 后退出码 **0**，

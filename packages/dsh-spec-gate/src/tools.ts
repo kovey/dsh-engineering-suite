@@ -107,6 +107,13 @@ import {
     type PlanRowKind,
 } from './plan-ledger.js'
 import { adrIndexPath, listAdr, recordAdr, renderAdrList } from './adr.js'
+import {
+    approvalNoteSuffix,
+    renderRejectionNote,
+    resolveRejectionNote,
+    type ApprovalWithNoteSource,
+    type RejectionNote,
+} from './rejection-note.js'
 
 const TEXT_OUTPUT = { type: 'string' } as const
 
@@ -555,9 +562,10 @@ async function refusalForDecision(input: {
     exec: unknown
     mission: MissionRecord
     decision: Extract<ApprovalRequestResult, { outcome: string }>
-    note: string | undefined
+    /** The agent's `spec_approve` note: a labelled fallback, never the human's reason. */
+    submitNote: string | undefined
 }): Promise<string> {
-    const { deps, exec, mission, decision, note } = input
+    const { deps, exec, mission, decision, submitNote } = input
     if (decision.outcome === 'rejected' || decision.outcome === 'cancelled') {
         // A digest mismatch is not a human rejection: the person said yes to a
         // document that then changed under them.
@@ -570,7 +578,10 @@ async function refusalForDecision(input: {
                 ].join('\n'),
             )
         }
-        return await handleRejection(deps, exec, mission, decision.outcome, decision.note ?? note)
+        return await handleRejection(deps, exec, mission, decision.outcome, {
+            ...(decision.note === undefined ? {} : { cardNote: decision.note }),
+            ...(submitNote === undefined ? {} : { submitNote }),
+        })
     }
     if (decision.outcome === 'rejected-by-host-policy') {
         throw new Error(
@@ -1047,7 +1058,11 @@ export function registerTools(
                 'Request approval of the current mission specification. When the harness has an approval channel the human is asked; the mission only becomes writable after the approval is granted.',
             parameters: {
                 missionId: { type: 'string', description: 'Mission to approve (default: the session mission).' },
-                note: { type: 'string', description: 'Why this specification is ready for approval.' },
+                note: {
+                    type: 'string',
+                    description:
+                        'Why this specification is ready for approval. Recorded as the SUBMITTER note: it is never used as the human rejection reason (that one comes from the review card, or from a follow-up question).',
+                },
             },
             output: { schema: TEXT_OUTPUT, render: (_args, value) => [{ type: 'text', text: value }] },
             async execute(args: ApproveArgs = {} as ApproveArgs, exec) {
@@ -1097,7 +1112,7 @@ export function registerTools(
                 if (existingMandate.kind === 'present') assertMandateReusable(mission, existingMandate.mandate, declaredScope)
                 const decision = await requestApproval(deps, exec, mission, args.note, effective)
                 if ('outcome' in decision) {
-                    return await refusalForDecision({ deps, exec, mission, decision, note: args.note })
+                    return await refusalForDecision({ deps, exec, mission, decision, submitNote: args.note })
                 }
                 // WHO approved matters: an IM click carries a user id and the card
                 // it came from, and the ledger keeps both. A terminal answerer that
@@ -1492,9 +1507,7 @@ export function registerTools(
                         ? '审批记录: 尚无（第 1 次送审还未决定）'
                         : `审批记录: 第 ${mission.approval.round} 次 → ${
                               mission.approval.state === 'approved' ? '通过' : '打回'
-                          }（by ${mission.approval.by}，${formatTime(mission.approval.at)}）${
-                              mission.approval.note === undefined ? '' : `；人工意见：${mission.approval.note}`
-                          }`,
+                          }（by ${mission.approval.by}，${formatTime(mission.approval.at)}）${approvalNoteSuffix(mission.approval)}`,
                 )
                 lines.push(
                     `spec-gate 拦截次数：本工作区 ${deps.guard.denialsFor(store.layout.rootDir)} 次` +
@@ -1858,34 +1871,47 @@ export function registerTools(
  * asked what to change when the host has a question channel, and the model gets
  * a result that names the exact next steps. Nothing here can approve anything —
  * the mission simply stays unapproved until a later round passes.
+ *
+ * The recorded reason has THREE sources and they are not interchangeable: the
+ * review card (`cardNote`), the follow-up question, and — only as a labelled
+ * fallback — the note the agent passed to `spec_approve` (`submitNote`). The
+ * submitter's note must not skip the question; see `rejection-note.ts`.
+ * @param notes - the card's note and the agent's submission note, kept apart.
+ * @returns the report (the rejection is already recorded, whatever it says).
  */
 async function handleRejection(
     deps: ToolDeps,
     exec: unknown,
     mission: MissionRecord,
     outcome: string,
-    note?: string,
+    notes: { cardNote?: string; submitNote?: string },
 ): Promise<string> {
     const store = deps.stores.for(mission.cwd)
     const round = store.nextApprovalRound(mission.id)
     const context = exec as { agent?: AgentLike; signal?: AbortSignal }
-    // The note may already exist (typed into the review card's input box); only
-    // ask again when the rejection arrived without one.
-    const reason = note ?? (await askWhatToChange(deps, context, mission))
-    const recorded = store.recordApproval(mission.id, {
+    // Priority card → asked → submitter. Only a card note skips the question:
+    // a submission note exists on almost every round, and letting it stand in
+    // for an answer is how the human was never asked (2026-12-02).
+    const note: RejectionNote | undefined = await resolveRejectionNote({
+        ...(notes.cardNote === undefined ? {} : { cardNote: notes.cardNote }),
+        ...(notes.submitNote === undefined ? {} : { submitNote: notes.submitNote }),
+        ask: () => askWhatToChange(deps, context, mission),
+    })
+    const decision: ApprovalWithNoteSource = {
         state: 'rejected',
         round,
         at: Date.now(),
         by: outcome === 'cancelled' ? 'cancelled' : 'approval',
-        ...(reason ?? note) === undefined ? {} : { note: (reason ?? note) as string },
-    })
+        ...(note === undefined ? {} : { note: note.text, noteSource: note.source }),
+    }
+    const recorded = store.recordApproval(mission.id, decision)
     const problems = deps.configFor(mission.cwd).problems ?? []
     void problems
     return [
         outcome === 'cancelled'
             ? `⏸️ 第 ${round} 次送审被取消（没有人给出决定）：mission ${mission.id} 仍未审批，写操作保持关闭。`
             : `🛑 第 ${round} 次送审被人工打回：mission ${mission.id} 回到未审批状态（旧审批已作废）。`,
-        ...(reason === undefined ? [] : ['', `人工意见：${reason}`]),
+        ...(note === undefined ? [] : ['', renderRejectionNote(note)]),
         '',
         '下一步（必须走完才能再写代码）：',
         '1. 按人工意见修改规格——重新调用 `spec_create`（带上修订后的验收标准/边界/负面约束/测试设计），旧审批与旧测试设计评审都会失效；',

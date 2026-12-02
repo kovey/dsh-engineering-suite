@@ -760,9 +760,173 @@ test('a rejection without a question channel still records and guides (regressio
     const mission = new MissionStoreRegistry().for(cwd).active('session-1')
     assert.equal(mission?.approval?.state, 'rejected')
     assert.equal(mission?.approval?.note, undefined)
+    // No note means no origin either: an origin without a note would claim a
+    // reason nobody gave (the field is spec-gate's addition to the record).
+    const raw = approvalOnDisk(cwd) as Record<string, unknown> | undefined
+    assert.equal(Object.hasOwn(raw ?? {}, 'noteSource'), false, '无 note 时不得写 noteSource')
     assert.match(text, /打回/)
     assert.match(text, /spec_create/)
 })
+
+// --- 打回理由的三个来源（2026-12-02：人的理由被送审说明顶掉） --------------------------
+//
+// `spec_approve` 的 note 是 AGENT 写的送审说明，不是人的意见。它曾经被当成"已有理由"
+// 传给打回处理，于是卡片输入没随决定回来时（nvim-tui 把输入当普通消息排队）既不追问，
+// 还把 agent 自己的话记成"人工意见"。以下五个用例钉住新的优先级：
+// 卡片（card）→ 追问（asked）→ 送审说明（submitter，且必须标明不是人工意见）。
+
+/** The raw approval record on disk (`noteSource` is spec-gate's addition, hidden by the typed view). */
+function approvalOnDisk(cwd: string): Record<string, unknown> | undefined {
+    const mission = new MissionStoreRegistry().for(cwd).active('session-1')
+    if (mission === undefined) return undefined
+    const raw = JSON.parse(
+        fs.readFileSync(path.join(cwd, '.dsh', 'missions', mission.id, 'mission.json'), 'utf8'),
+    ) as { approval?: Record<string, unknown> }
+    return raw.approval
+}
+
+/** A `userQuestions` fake that records every request and answers with `answer`. */
+function questionsService(asked: unknown[], answer: (id: string) => unknown) {
+    return {
+        ask: async (request: unknown) => {
+            asked.push(request)
+            const id = (request as { questions: { id: string }[] }).questions[0]?.id ?? ''
+            return answer(id)
+        },
+    }
+}
+
+test('TC-3901 a rejection reason typed into the CARD wins, and is not asked about again (card)', async () => {
+    const cwd = tempWorkspace('spec-gate-reject-card-')
+    const tui = fakeTui(cwd)
+    const asked: unknown[] = []
+    const fake = createFakeHost({
+        cwd,
+        services: {
+            'nvim-tui': tui.api,
+            userQuestions: questionsService(asked, () => ({ answers: [] })),
+        },
+    })
+    apply(fake.ctx as never, { logFile: path.join(cwd, 'spec-gate.log'), approval: 'seam' })
+    await fake.runTool('spec_create', DRAFT)
+    // The submitter's note is present on purpose: it must NOT outrank the card.
+    tui.queue('spec:reject', 'reject:验收标准不全或不准确')
+    const text = runText(await fake.runTool('spec_approve', { note: '我已自查，可以批了' }))
+
+    const approval = approvalOnDisk(cwd)
+    assert.equal(approval?.['state'], 'rejected')
+    assert.equal(approval?.['note'], '验收标准不全或不准确', '记录的是卡片里的理由，不是送审说明')
+    assert.equal(approval?.['noteSource'], 'card')
+    assert.equal(asked.length, 0, '卡片已有 note：不得再问"要改什么"')
+    assert.match(text, /人工意见：验收标准不全或不准确（来源：审批卡片输入）/)
+    assert.equal(new MissionStoreRegistry().for(cwd).active('session-1')?.spec?.approvedAt, undefined)
+})
+
+test('TC-3902 without a card note the follow-up ANSWER is the reason — the submitter note does not skip it (asked)', async () => {
+    const cwd = tempWorkspace('spec-gate-reject-asked-')
+    const asked: unknown[] = []
+    const fake = createFakeHost({
+        cwd,
+        approvalOutcome: 'rejected',
+        services: { userQuestions: questionsService(asked, (id) => ({ answers: [{ id, selected: [], custom: '改 AC-3' }] })) },
+    })
+    // reviewChannel=approval: the userQuestions service is the FOLLOW-UP channel
+    // only, not the review card (that is what the TUI/seam routes do here).
+    apply(fake.ctx as never, { logFile: path.join(cwd, 'spec-gate.log'), reviewChannel: 'approval' })
+    await fake.runTool('spec_create', DRAFT)
+    const text = runText(await fake.runTool('spec_approve', { note: '送审说明：可以批了' }))
+
+    const approval = approvalOnDisk(cwd)
+    assert.equal(approval?.['state'], 'rejected')
+    assert.equal(approval?.['note'], '改 AC-3', '追问的回答优先于送审说明')
+    assert.equal(approval?.['noteSource'], 'asked')
+    assert.equal(asked.length, 1, '送审说明不得短路追问：人必须被问到')
+    assert.match(text, /人工意见：改 AC-3（来源：打回后的追问回答）/)
+    assert.doesNotMatch(text, /送审说明，不是人工意见/, '有人的回答时不该回退到送审说明')
+})
+
+test('TC-3903 empty answer / throwing channel / no channel all fall back to the submitter note, labelled (submitter)', async () => {
+    const scenarios = [
+        {
+            name: '追问返回空',
+            services: {
+                userQuestions: questionsService([], (id) => ({ answers: [{ id, selected: [] }] })),
+            },
+            reviewChannel: 'approval' as const,
+        },
+        {
+            name: '追问抛错',
+            services: { userQuestions: { ask: async () => Promise.reject(new Error('channel gone')) } },
+            reviewChannel: 'approval' as const,
+        },
+        { name: '通道不存在', services: {}, reviewChannel: undefined },
+    ]
+    for (const scenario of scenarios) {
+        const cwd = tempWorkspace('spec-gate-reject-submitter-')
+        const fake = createFakeHost({ cwd, approvalOutcome: 'rejected', services: scenario.services })
+        apply(fake.ctx as never, {
+            logFile: path.join(cwd, 'spec-gate.log'),
+            ...(scenario.reviewChannel === undefined ? {} : { reviewChannel: scenario.reviewChannel }),
+        })
+        await fake.runTool('spec_create', DRAFT)
+        const text = runText(await fake.runTool('spec_approve', { note: '我已自查：AC 与用例齐全' }))
+
+        const approval = approvalOnDisk(cwd)
+        assert.equal(approval?.['state'], 'rejected', `${scenario.name}：打回本身必须生效`)
+        assert.equal(approval?.['note'], '我已自查：AC 与用例齐全', `${scenario.name}：回退送审说明`)
+        assert.equal(approval?.['noteSource'], 'submitter', `${scenario.name}：来源必须标记`)
+        assert.match(
+            text,
+            /送审说明：我已自查：AC 与用例齐全（来源：送审时的说明，不是人工意见）/,
+            `${scenario.name}：文案必须标明不是人工意见`,
+        )
+        assert.doesNotMatch(text, /人工意见：我已自查/, `${scenario.name}：不得把 agent 的说明记成人工意见`)
+
+        // `spec_status` reads the same record and must not relabel it either.
+        const status = runText(await fake.runTool('spec_status', {}))
+        assert.match(status, /送审说明：我已自查：AC 与用例齐全（来源：送审时的说明，不是人工意见）/, scenario.name)
+        assert.doesNotMatch(status, /人工意见：我已自查/, scenario.name)
+    }
+})
+
+test('TC-3904 no card note, no answer, no submitter note: no note and no noteSource, the rejection still lands', async () => {
+    const cwd = tempWorkspace('spec-gate-reject-none-')
+    const fake = createFakeHost({ cwd, approvalOutcome: 'rejected' })
+    apply(fake.ctx as never, { logFile: path.join(cwd, 'spec-gate.log') })
+    await fake.runTool('spec_create', DRAFT)
+    const text = runText(await fake.runTool('spec_approve', {}))
+
+    const approval = approvalOnDisk(cwd)
+    assert.equal(approval?.['state'], 'rejected')
+    assert.equal(approval?.['round'], 1)
+    assert.equal(approval?.['note'], undefined, '三者都没有时不写 note')
+    assert.equal(Object.hasOwn(approval ?? {}, 'noteSource'), false, '三者都没有时不写 noteSource')
+    assert.doesNotMatch(text, /人工意见：|送审说明：/)
+    assert.match(text, /打回/)
+    // The rejection is effective: the mission is unapproved, so writes stay closed.
+    assert.equal(new MissionStoreRegistry().for(cwd).active('session-1')?.spec?.approvedAt, undefined)
+    assert.match(fake.guardReason({ name: 'write', arguments: { file_path: 'src/server.ts' }, agent: fake.agent }) ?? '', /尚未审批/)
+})
+
+test('TC-3905 a follow-up that THROWS never blocks the rejection (the channel is not the gate)', async () => {
+    const cwd = tempWorkspace('spec-gate-reject-ask-throw-')
+    const fake = createFakeHost({
+        cwd,
+        approvalOutcome: 'rejected',
+        services: { userQuestions: { ask: async () => Promise.reject(new Error('channel exploded')) } },
+    })
+    apply(fake.ctx as never, { logFile: path.join(cwd, 'spec-gate.log'), reviewChannel: 'approval' })
+    await fake.runTool('spec_create', DRAFT)
+    const text = runText(await fake.runTool('spec_approve', { note: 'ready' }))
+
+    const approval = approvalOnDisk(cwd)
+    assert.equal(approval?.['state'], 'rejected', '追问抛错不能让打回消失')
+    assert.equal(approval?.['note'], 'ready')
+    assert.equal(approval?.['noteSource'], 'submitter')
+    assert.match(text, /（来源：送审时的说明，不是人工意见）/)
+    assert.equal(new MissionStoreRegistry().for(cwd).active('session-1')?.spec?.approvedAt, undefined)
+})
+
 
 /** A stand-in for nvim-tui's public ext API: records opens and fires actions. */
 function fakeTui(cwd: string) {
