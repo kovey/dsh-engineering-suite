@@ -15,6 +15,17 @@
  *    and renamed over `kb.db` (`rename` is atomic on one filesystem), so a crash
  *    at any point leaves either the previous database or the new one.
  *
+ * Why `postings` is `WITHOUT ROWID` with `PRIMARY KEY(token, chunk_id)`: the
+ * lookup is always by token, so the table can BE the index. The first layout
+ * (`PRIMARY KEY(token, chunk_id)` on a rowid table) stored every posting twice —
+ * once in the rows, once in the automatic unique index — and then a third time
+ * in the redundant `INDEX postings(token)`: 175 MiB for the same 5,593-chunk
+ * corpus the old 72 MiB JSON artifact covered. A WITHOUT ROWID table stores the
+ * (token, chunk_id) key in one B-tree with `tf` in the leaf, so one copy instead
+ * of three and the lookup order (token first) is the key order: `WHERE token = ?`
+ * is still a range scan, `ORDER BY` on the key needs no sort, and `tf` comes
+ * along without a rowid indirection.
+ *
  * Why the schema is plain tables rather than an FTS5 index: the tokeniser
  * already produces the exact terms a query uses (CJK bigrams, lowercased
  * identifier runs, literal ids), so `WHERE token = ?` is both sufficient and
@@ -57,12 +68,18 @@ export interface WriteIndexInput {
     postingsDigest: string
 }
 
-/** The schema, in creation order (`postings_token` is the lookup index). */
+/**
+ * The schema, in creation order.
+ *
+ * `postings` has NO second index: `PRIMARY KEY(token, chunk_id)` on a
+ * `WITHOUT ROWID` table IS the token lookup (see the module comment). Creating
+ * `INDEX postings(token)` again would double the largest table for no query —
+ * every read is `WHERE token = ?`, which the primary key already serves.
+ */
 const SCHEMA: readonly string[] = [
     'CREATE TABLE chunks (id TEXT PRIMARY KEY, doc_id TEXT, kind TEXT, path TEXT, title TEXT, from_line INT, to_line INT, text TEXT, length INT)',
-    'CREATE TABLE postings (token TEXT, chunk_id TEXT, tf INT, PRIMARY KEY(token, chunk_id))',
+    'CREATE TABLE postings (token TEXT NOT NULL, chunk_id TEXT NOT NULL, tf INTEGER NOT NULL, PRIMARY KEY(token, chunk_id)) WITHOUT ROWID',
     'CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)',
-    'CREATE INDEX IF NOT EXISTS postings_token ON postings(token)',
 ]
 
 /** Make a failed build clean up its temporary database. */

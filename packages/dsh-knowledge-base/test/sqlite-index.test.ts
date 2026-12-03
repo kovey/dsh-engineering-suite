@@ -5,7 +5,10 @@
  * What these cases hold the change to (they are the executable form of the spec):
  *
  *  - **TC-4602 / AC-001** the artifact is one `kb.db` (`chunks`, `postings`,
- *    `meta`, `INDEX postings(token)`) and `postings.json` is no longer written.
+ *    `meta`) and `postings.json` is no longer written. `postings` is a
+ *    `WITHOUT ROWID` table keyed `(token, chunk_id)` and carries NO second
+ *    index: the primary key is the lookup, and a duplicate B-tree on `(token)`
+ *    is exactly the 175 MiB layout revision 3 of the spec rules out.
  *  - **TC-4601 / AC-002** the ranking did not move: on a fixed query set, the
  *    SQLite reader and the old in-memory path produce the SAME top-10 chunk ids,
  *    in the same order, with the same scores. A second (guarded) case runs the
@@ -247,10 +250,28 @@ test('TC-4602 AC-001 the index is kb.db with chunks/postings/meta and no posting
         assert.deepEqual(tables, ['chunks', 'meta', 'postings'])
         const columns = (database.prepare("SELECT name FROM pragma_table_info('chunks')").all() as { name: string }[]).map((row) => row.name)
         assert.deepEqual(columns, ['id', 'doc_id', 'kind', 'path', 'title', 'from_line', 'to_line', 'text', 'length'])
-        const postingColumns = (database.prepare("SELECT name FROM pragma_table_info('postings')").all() as { name: string }[]).map((row) => row.name)
-        assert.deepEqual(postingColumns, ['token', 'chunk_id', 'tf'])
-        const index = database.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'postings_token'").get()
-        assert.ok(index !== undefined, 'the token lookup index must exist')
+        const postingColumns = (database.prepare("SELECT name, pk FROM pragma_table_info('postings')").all() as { name: string; pk: number }[]).map(
+            (row) => ({ name: row.name, pk: row.pk }),
+        )
+        assert.deepEqual(postingColumns.map((column) => column.name), ['token', 'chunk_id', 'tf'])
+        assert.deepEqual(
+            postingColumns
+                .filter((column) => column.pk > 0)
+                .sort((left, right) => left.pk - right.pk)
+                .map((column) => column.name),
+            ['token', 'chunk_id'],
+            'the primary key is (token, chunk_id): token first is what makes WHERE token = ? a range scan',
+        )
+        // The table itself must be the index. Any `type='index'` row on postings
+        // is a SECOND copy of every (token, chunk_id) pair — the 175 MiB layout
+        // this revision replaces (the old one had two extra copies: the automatic
+        // unique index and INDEX postings_token).
+        const postingIndexes = database.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'postings'").all() as {
+            name: string
+        }[]
+        assert.deepEqual(postingIndexes, [], 'no redundant index on postings: WITHOUT ROWID + PRIMARY KEY(token, chunk_id) is the lookup')
+        const postingsSql = (database.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'postings'").get() as { sql: string }).sql
+        assert.match(postingsSql, /WITHOUT\s+ROWID/i, 'postings must be WITHOUT ROWID, otherwise the table and its unique index both hold every key')
         const keys = new Set((database.prepare('SELECT key FROM meta').all() as { key: string }[]).map((row) => row.key.split(':')[0] as string))
         for (const key of ['version', 'chunkCount', 'averageLength', 'lengths', 'titleTokens', 'symbolTokens', 'chunksDigest', 'postingsDigest']) {
             assert.ok(keys.has(key), `meta.${key} must be stored`)
@@ -434,6 +455,10 @@ test('TC-4601 (现网) the pre-migration 5,593-chunk artifact ranks identically 
             chunksDigest: sha256(fs.readFileSync(legacyChunks, 'utf8')),
             postingsDigest: digestPostings(postings),
         })
+        // AC-001's size claim, on the corpus it names: the compact layout must
+        // stay under 100 MiB (the rowid + redundant-index layout was 175 MiB).
+        const dbBytes = fs.statSync(path.join(temp, DB_FILE)).size
+        assert.ok(dbBytes <= 100 * 1024 * 1024, `kb.db must be ≤ 100 MiB on the 5,593-chunk corpus (got ${(dbBytes / 1024 / 1024).toFixed(1)} MiB)`)
         const reader = openIndex(temp).reader
         assert.ok(reader !== undefined)
         const oldReader = memoryReaderOf(chunks, postings)

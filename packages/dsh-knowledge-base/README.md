@@ -164,10 +164,17 @@ handler 的行为（每一条都有测试）：
   chunks.jsonl     每行一块：{ id, docId, kind, path, title, from, to, text, symbols? }（人类可读副本）
   kb.db            node:sqlite 单库（读路径，零新依赖）：
                      chunks(id PK, doc_id, kind, path, title, from_line, to_line, text, length)
-                     postings(token, chunk_id, tf, PRIMARY KEY(token, chunk_id)) + INDEX postings(token)
+                     postings(token, chunk_id, tf, PRIMARY KEY(token, chunk_id)) WITHOUT ROWID
                      meta(key PK, value)   # version/chunkCount/averageLength/totals/lengths/titleTokens/
                                            # symbolTokens/chunksDigest/postingsDigest + 每块的 symbol:<id>
 ```
+
+- **`postings` 没有第二个索引**：`WITHOUT ROWID` + `PRIMARY KEY(token, chunk_id)` 让表本身就是
+  "按 token 查"的 B 树（`WHERE token = ?` 是一次范围扫描，`tf` 就在叶子行里）。主键即索引——
+  再建 `INDEX postings(token)` 只是把同一批 key 存第二遍；而在普通 rowid 表上声明同一个主键还会
+  自动再生一份唯一索引：三份 key 的布局在**同一份 5,593 块语料**上是 **175 MiB**，紧凑布局是
+  **91.9 MiB**（≤100 MiB 的目标；旧 JSON 产物 72 MiB）。其中 `postings` 70.2 MiB、`chunks` 19.7 MiB、
+  `meta` 1.5 MiB、其余索引 <1 MiB——剩下的体积主要是每条 posting 都要重复的块 id（约 52 MB 原文）。
 
 - **块 id 是内容寻址的**：`<docId>:<from>-<to>`（`docId = kind:path`，派生文档带 `#<mission>`/`#<version>`/`#<行号>` 区分）。
   id、块文本、倒排索引里都**没有时间戳**，所以**未改动的仓库重建后 `chunks.jsonl` 与 `kb.db` 字节完全相同**，
@@ -182,7 +189,8 @@ handler 的行为（每一条都有测试）：
 - **旧格式自动重建一次**：目录里只有旧的 `chunks.jsonl` + `postings.json`（没有 `kb.db`），或 `kb.db` 的
   `meta.version` 不是本版本认识的 → `kb_search` 报告「索引为旧格式，需重建」并走与 `kb_index` 相同的路径
   重建一次，然后正常作答；`kb_status` 只报告、不改盘。**损坏的 `kb.db` 不自动重建**：报告"无法读取（索引损坏）"、
-  拒绝作答并点名 `kb_index`。
+  拒绝作答并点名 `kb_index`。存储版本当前是 **2**：版本 1 是上一版的 rowid 布局（175 MiB），
+  升级后第一次检索会按同一条路径重建为紧凑布局。
 - **整体替换，不做合并**：重建把三个文件一起换（合并会留下已删除文件的块）。`loadIndex` 仍保留为
   **deprecated 兼容层**（`scripts/kb.mjs` 在包外按旧形状调用它）：它打开同一个 `kb.db`，被访问时按需物化
   `chunks` / `postings`——只有那条 CLI 入口付这份代价，插件自身的工具/命令/服务都走 `openIndex`。

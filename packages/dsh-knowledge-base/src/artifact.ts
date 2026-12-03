@@ -43,8 +43,17 @@ export const POSTINGS_FILE = 'postings.json'
 export const DB_FILE = 'kb.db'
 /** Manifest format version; a mismatch is reported, never silently tolerated. */
 export const KB_INDEX_VERSION = 1
-/** Storage format version recorded in `meta.version`; any other value means rebuild. */
-export const KB_DB_VERSION = 1
+/**
+ * Storage format version recorded in `meta.version`; any other value means
+ * rebuild.
+ *
+ * 2: `postings` is a `WITHOUT ROWID` table whose `PRIMARY KEY(token, chunk_id)`
+ *    is the token lookup, and the redundant `INDEX postings(token)` is gone.
+ *    A database built by version 1 still answers queries, but it is the 175 MiB
+ *    layout this version replaces, so it is reported as old format and rebuilt
+ *    once — the same mechanism AC-004 already defines for a version mismatch.
+ */
+export const KB_DB_VERSION = 2
 
 /** One indexed chunk (one row of the `chunks` table and of `chunks.jsonl`). */
 export interface KbChunk {

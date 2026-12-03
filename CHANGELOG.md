@@ -8,10 +8,18 @@
 
 - **单库（AC-001）**：索引目录现在写 `manifest.json` + `chunks.jsonl`（人类可读副本，照旧）+ **`kb.db`**
   （Node 24 内置 `node:sqlite` 的 `DatabaseSync`，**零新依赖**）：表 `chunks(id PK, doc_id, kind, path, title,
-  from_line, to_line, text, length)`、`postings(token, chunk_id, tf, PRIMARY KEY(token, chunk_id))`、
-  `meta(key PK, value)`，外加 `INDEX postings(token)`。写盘是**一个事务写进 `kb.db.tmp` → 关闭 → `rename`**，
+  from_line, to_line, text, length)`、`postings(token, chunk_id, tf, PRIMARY KEY(token, chunk_id)) WITHOUT ROWID`、
+  `meta(key PK, value)`。写盘是**一个事务写进 `kb.db.tmp` → 关闭 → `rename`**，
   所以崩溃只会留下旧库或新库，不会留下半份；`manifest.json` 仍然最后写。**不再写 `postings.json`**，
   重建时会把旧版本留下的那份删掉（56 MB 死重量）。
+- **紧凑的 postings（AC-001 修订 3）**：第一版把 `postings` 建成 rowid 表 + 同名列主键 + `INDEX postings(token)`，
+  同一批 key 在库里存了三遍——**同一份 5,593 块语料实测 175 MiB**，比它取代的 72 MiB JSON 产物还大，不可接受。
+  现在删掉冗余索引、`postings` 改为 `WITHOUT ROWID`，`PRIMARY KEY(token, chunk_id)` 本身就是按 token 查的
+  B 树（`WHERE token = ?` 仍是范围扫描，`tf` 在叶子行里）：同语料 **91.9 MiB**（≤100 MiB），
+  `dbstat` 拆开 `postings` 70.2 / `chunks` 19.7 / `meta` 1.5 / 其余索引 <1 MiB；建库约 1.1 s。查询没有变慢：
+  8 条固定查询 top-10 逐条一致（id 与分数），open + search 中位 **14.1 ms**（把 chunks/postings 整份物化
+  一遍中位 1037 ms），单次检索只触达 31–2,194 行 postings（全表约 92 万行）。存储版本升到 **2**：
+  版本 1 的 `kb.db`（175 MiB 布局）会被当作旧格式，在首次 `kb_search` 时自动重建一次。
 - **不用 FTS5（AC-002 的语义前提）**：分词器已经产出查询要用的确切词（CJK bigram、折叠大小写的标识符、按字面查的 id），
   `WHERE token = ?` 既充分又稳定；FTS5 会重新分词并用它自己的排序公式替掉本包的 BM25（`k1=1.2`、`b=0.75`、
   `tf = 3·标题 + 2·符号 + 1·正文`）。**打分公式与字段权重一行未改**。
