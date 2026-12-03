@@ -23,7 +23,8 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { type AgentLike } from 'dsh-eng-core'
 import { type KnowledgeBaseConfig } from './config.js'
-import { indexDirOf, loadIndex } from './index-store.js'
+import { indexDirOf } from './index-store.js'
+import { openIndex } from './sqlite-reader.js'
 import { indexFingerprint } from './fingerprint.js'
 import { displayPath, freshnessLines, renderIndexReport, renderSearchReport, renderStatusReport } from './report.js'
 import { buildWorkspaceIndex, searchWorkspace, type IndexOptions, type OperationDeps, type SearchOptions } from './operations.js'
@@ -123,12 +124,14 @@ export function runStatus(deps: ToolDeps, agent: AgentLike | undefined): string 
     const effective = deps.configFor(agent)
     const config = effective.config
     const dir = indexDirOf(cwd, config)
-    const loaded = loadIndex(dir)
+    const loaded = openIndex(dir)
     const current = indexFingerprint(cwd, dir)
     // The "never built" branch has nothing to compare, so it prints no freshness
-    // line — but a manifest that exists is always compared, and the comparison
-    // names the directory it ignores.
+    // line — but a manifest that exists is always compared against the workspace.
     const freshness = loaded.manifest === undefined ? { lines: [], stale: false } : freshnessLines(loaded.manifest.fingerprint, current, displayPath(cwd, dir))
+    // The report works from the manifest and the per-kind counts read at open
+    // time, so the database handle is not needed once they are in hand.
+    loaded.reader?.close()
     return renderStatusReport({ cwd, effective, dir, loaded, freshness, current })
 }
 
@@ -158,7 +161,7 @@ export function registerTools(
         defineTool({
             name: 'kb_index',
             description:
-                'Build (or rebuild) the project knowledge base: a deterministic lexical index of this repository\'s own specifications (.dsh/specs), architecture decisions (.dsh/adr), delivery trail (missions and releases, summarised through the mission store), planning ledger (.dsh/plan.jsonl), repository markdown and source code in the eleven languages the suite measures (ts/tsx/js/mjs/cjs/go/py/rb/php/rs/java/kt/kts/cs/swift; symbols are extracted for go/ts/js/python by the suite\'s existing extractors, the other seven are indexed as TEXT and reported as 「无符号提取器（文本索引）」 — never as skipped, because their text IS indexed). Writes .dsh/kb/{manifest.json,chunks.jsonl,postings.json}; every write is atomic and ids are content-addressed, so rebuilding an unchanged repository produces byte-identical chunks and reports "unchanged" instead of pretending to have rebuilt. Three facts are judged separately and never merged, in this precedence: a missing manifest (first build); the COVERAGE the caller asked for (the enabled sources, `only`) differing from the coverage the manifest records — reported as 来源覆盖变了, which rewrites the manifest and, when the document set really differs, the two content artifacts (a partial → full transition can never be reported as "nothing changed", and the manifest always ends up recording what was just requested); a moved content/fingerprint (see below). When the indexed content is unchanged but the recorded git fingerprint no longer matches the workspace (a tracked file no source covers was edited, e.g. .gitignore), it refreshes ONLY manifest.json\'s fingerprint and builtAt — reported as its own change kind, never as "unchanged" and never as a forced rebuild — so kb_search/kb_status stop calling the index stale without pretending the content moved. Reports per-source document/chunk counts, every file it skipped WITH the reason, the git fingerprint and what the index itself knows it is missing. No network, no embeddings, no model.',
+                'Build (or rebuild) the project knowledge base: a deterministic lexical index of this repository\'s own specifications (.dsh/specs), architecture decisions (.dsh/adr), delivery trail (missions and releases, summarised through the mission store), planning ledger (.dsh/plan.jsonl), repository markdown and source code in the eleven languages the suite measures (ts/tsx/js/mjs/cjs/go/py/rb/php/rs/java/kt/kts/cs/swift; symbols are extracted for go/ts/js/python by the suite\'s existing extractors, the other seven are indexed as TEXT and reported as 「无符号提取器（文本索引）」 — never as skipped, because their text IS indexed). Writes .dsh/kb/{manifest.json,chunks.jsonl,kb.db}: one node:sqlite database for the read path and chunks.jsonl as the human-readable copy (the 56 MB postings.json is gone; a rebuild removes a leftover one). Every write is atomic and ids are content-addressed, so rebuilding an unchanged repository produces byte-identical chunks and reports "unchanged" instead of pretending to have rebuilt. Three facts are judged separately and never merged, in this precedence: a missing manifest (first build); the COVERAGE the caller asked for (the enabled sources, `only`) differing from the coverage the manifest records — reported as 来源覆盖变了, which rewrites the manifest and, when the document set really differs, the two content artifacts (a partial → full transition can never be reported as "nothing changed", and the manifest always ends up recording what was just requested); a moved content/fingerprint (see below). When the indexed content is unchanged but the recorded git fingerprint no longer matches the workspace (a tracked file no source covers was edited, e.g. .gitignore), it refreshes ONLY manifest.json\'s fingerprint and builtAt — reported as its own change kind, never as "unchanged" and never as a forced rebuild — so kb_search/kb_status stop calling the index stale without pretending the content moved. Reports per-source document/chunk counts, every file it skipped WITH the reason, the git fingerprint and what the index itself knows it is missing. No network, no embeddings, no model.',
             parameters: {
                 force: { type: 'boolean', description: 'Rewrite the artifact even when nothing changed (default false: an unchanged repository — same coverage, same content, same fingerprint — is reported as unchanged and nothing is written; a moved fingerprint is refreshed on its own, without force).' },
                 only: {
@@ -204,7 +207,7 @@ export function registerTools(
         defineTool({
             name: 'kb_status',
             description:
-                'READ-ONLY status of the project knowledge base: the manifest summary (builtAt, format version, git fingerprint), the artifact size, per-source document/chunk coverage with every skipped file and its reason, freshness against the CURRENT workspace fingerprint, the limitations the index recorded about itself, the tokenisation/scoring settings in force, and the honest statement of what this index is and is not (a lexical index of the listed sources with path:line citations — not embeddings, not a chatbot, not the git history). Coverage is read from what is ACTUALLY indexed: a source the manifest does not list whose documents are in chunks.jsonl is reported as a manifest/artifact disagreement (naming kb_index as the fix) instead of being called "not in this index" — and a partial build\'s own limitation is stated whenever the manifest really records one. Use it before claiming the index "has nothing" about something.',
+                'READ-ONLY status of the project knowledge base: the manifest summary (builtAt, format version, git fingerprint), the artifact size, per-source document/chunk coverage with every skipped file and its reason, freshness against the CURRENT workspace fingerprint, the limitations the index recorded about itself, the tokenisation/scoring settings in force, and the honest statement of what this index is and is not (a lexical index of the listed sources with path:line citations — not embeddings, not a chatbot, not the git history). Coverage is read from what is ACTUALLY indexed (the kb.db store): a source the manifest does not list whose documents are in the store is reported as a manifest/artifact disagreement (naming kb_index as the fix) instead of being called "not in this index" — and a partial build\'s own limitation is stated whenever the manifest really records one. A pre-SQLite artifact (chunks.jsonl + postings.json, no kb.db) is reported as 旧格式、需重建. Use it before claiming the index "has nothing" about something.',
             parameters: {},
             output: { schema: TEXT_OUTPUT, render: (_args, value) => [{ type: 'text', text: value }] },
             async execute(_args: unknown, exec) {

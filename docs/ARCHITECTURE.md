@@ -811,9 +811,20 @@ IM 侧的职责（不在本仓库）：卡片按钮不可伪造且一次性、�
 | `docs` | 仓库自己的 markdown（`README.md`、`docs/**`、根级 `*.md`） |
 | `code` | 源码：**门禁测量的十一种语言**（ts/tsx/js/mjs/cjs/go/py/rb/php/rs/java/kt/kts/cs/swift）。go/ts/js/python 有**符号表**（名称/种类/行号，来自既有提取器）+ 分块正文；其余七种**只做文本索引**，报告写「无符号提取器（文本索引）：<语言> × N」——如实标注，不谎称有符号，也不把它们算成"跳过"（文本确实进了索引） |
 
-**怎么保证确定性**：分块 id 是内容寻址（`kind:path:from-to`），**不含时间戳**——仓库不变时重建，`chunks.jsonl`
-逐字节相同，只有 `manifest.json` 的 `builtAt` 会变（测试就是这么断言的）。写盘走"临时文件 + rename"，
-且 **manifest 最后写**：崩溃不可能留下"与自身 postings 不匹配的分块清单"。
+**存储：一个 `node:sqlite` 库，不是每次查询解析 56 MB 的 JSON**。索引目录里是三份文件：
+`manifest.json`（它是什么、覆盖了什么、漏了什么）、`chunks.jsonl`（人类可读副本：评审可以 diff、可以 `grep`）、
+`kb.db`（**读路径**：`chunks` / `postings` / `meta` 三张表，外加 `INDEX postings(token)`）。
+**不用 FTS5**：分词器已经产出查询要用的确切词（CJK bigram、折叠大小写的标识符、按字面查的 id），
+`WHERE token = ?` 既充分又稳定；FTS5 会重新分词，并用它自己的排序公式替掉本包的 BM25（`k1=1.2`、`b=0.75`、
+字段加权折进 tf）——排序语义一行都不用改，也不该改。
+`postings.json` 不再写（旧版本留下的那份会在重建时删除），但它承载的判断没有丢：`meta.postingsDigest`
+仍然回答"块列表没动、倒排索引变了"这个 `kb_index` 的既有事实。
+
+**怎么保证确定性**：分块 id 是内容寻址（`kind:path:from-to`），**不含时间戳**——仓库不变时重建，
+`chunks.jsonl` 与 `kb.db` 逐字节相同，只有 `manifest.json` 的 `builtAt` 会变（测试就是这么断言的）。
+写盘走"临时文件 + rename"：`kb.db` 先在 `kb.db.tmp` 里用一个事务写完、关闭、再 `rename`；
+`chunks.jsonl` 同样；且 **manifest 最后写**：崩溃不可能留下"与自身 postings 不匹配的分块清单"，
+`kb.db.tmp` 也不会被当成索引（读取只认 `kb.db`）。
 
 **怎么检索**：ASCII 词（case-fold + 最小长度）+ CJK **重叠 bigram**（`登录失败` → 登录/录失/失败）；
 打分为 **BM25**（`k1 = 1.2`、`b = 0.75`、`IDF = ln(1 + (N - df + 0.5)/(df + 0.5))`），
@@ -856,6 +867,36 @@ IM 侧的职责（不在本仓库）：卡片按钮不可伪造且一次性、�
 
 **它不是什么**：不是嵌入检索（词法召回会漏掉同义改写）、不是聊天机器人（回答由模型基于引用组织）、
 不是 git 历史（只索引上述明确的来源）、更不是决策依据——决策的依据仍是门禁记录与回执。
+
+#### 5.17.1 查询只读命中词的 postings，而不是整份倒排表
+
+旧实现把 `postings.json`（56 MB、92 万条记录）在每次查询时 `readText` + `JSON.parse` 一遍：实测一次检索约
+**459 ms**（其中 JSON 解析 ~292 ms、读文件 ~89 ms），RSS 峰值 ~150 MB，而真正用到的只是查询里那几个词的
+倒排桶。现在的读路径分三步，代价与命中词数成正比：
+
+1. `SELECT chunk_id, tf FROM postings WHERE token = ?` —— 每个查询词一次索引查找（`postings_token`）；
+   词频 `df` 用 `SELECT COUNT(*) … WHERE token = ?` 现取（不再需要把六万条 df 整份读进来）。
+2. 候选集合 = 这些 postings 的 chunk ∪ 标题/符号 token 命中的 chunk ∪ 字面包含 id 的 chunk（`AC-003`
+   必须能按 id 找到，即使分词会把它拆成 `ac` + `003`）。打分公式与字段权重**没有改动**，只是要考虑的
+   chunk 少了——候选集合变小不会改变任何一条命中式的分数。
+3. 只有要引用的那几条命中才 `SELECT … FROM chunks WHERE id = ?` 取正文（片段需要原文；BM25 只需要长度
+   与词频，二者分别在 `chunks.length`、postings 与 `meta.lengths` 里）。
+
+**排序不变是可验证的，不是承诺**：`packages/dsh-knowledge-base/test/sqlite-index.test.ts` 用固定查询集
+（中文词、英文标识符、`AC-003` / `TC-4601` 这类 id）比较"旧路径（`chunks.jsonl` + `postings.json` 的内存形态）"
+与"SQLite reader"的 top-10 chunk id 序列与分数，逐条相等；其中一条用例在仓库**自己的 5,593 块旧产物**上
+跑同一组对照（旧产物迁移后该用例自行跳过：对照物不存在了）。另有一条用例统计一次检索真正触达的 postings
+行数，并断言它等于查询词 df 之和、耗时远低于 459 ms——"没有读整份索引"是数字，不是形容词。
+
+**旧格式自动重建一次**：没有 `kb.db`（只有旧的 `chunks.jsonl` + `postings.json`），或 `kb.db` 的
+`meta.version` 不是本版本认识的，`kb_search` 会明确报告「索引为旧格式，需重建」，然后走与 `kb_index`
+完全相同的构建路径重建**一次**（受同一个冷却窗口与互斥约束），重建后正常作答并删除死掉的
+`postings.json`；`kb_status` 只报告、不改盘。**损坏的 `kb.db` 不自动重建**：它被报告为"无法读取（索引损坏）"，
+检索拒绝作答并点名 `kb_index`——静默重写一份可能正被人检查的产物，比说"它坏了"更糟。
+
+`loadIndex(dir)` 保留为 **deprecated 兼容层**：`scripts/kb.mjs`（在包外、且不在本次改动的文件边界内）仍然
+按旧形状调用它，所以它打开同一个 `kb.db`、在被访问时按需物化 `chunks` / `postings`。只有那条 CLI 入口付
+这份代价；插件自己的 `kb_index` / `kb_search` / `kb_status` / IM `/kb` / 服务都不再经过它。
 
 ### 5.18 把 IM 交互嵌进流程（可选通道，未配置即不启用）
 

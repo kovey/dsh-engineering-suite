@@ -1,3 +1,44 @@
+## [未发布]
+
+### 性能 · 知识库索引改为 `node:sqlite` 单库：查询只读命中词的 postings，不再解析 56 MB JSON（`dsh-knowledge-base`）
+
+真实成本（本机实测，2026-12-03）：`loadIndex` 每次检索都把 `postings.json`（56 MB、92 万条记录）`readText` +
+`JSON.parse` 一遍——一次检索 **~459 ms**（JSON 解析 ~292 ms、读文件 ~89 ms），RSS 峰值 ~150 MB，而查询真正用到的
+只是其中几个词的倒排桶。`chunks.jsonl` 16 MB 也要整份解析。
+
+- **单库（AC-001）**：索引目录现在写 `manifest.json` + `chunks.jsonl`（人类可读副本，照旧）+ **`kb.db`**
+  （Node 24 内置 `node:sqlite` 的 `DatabaseSync`，**零新依赖**）：表 `chunks(id PK, doc_id, kind, path, title,
+  from_line, to_line, text, length)`、`postings(token, chunk_id, tf, PRIMARY KEY(token, chunk_id))`、
+  `meta(key PK, value)`，外加 `INDEX postings(token)`。写盘是**一个事务写进 `kb.db.tmp` → 关闭 → `rename`**，
+  所以崩溃只会留下旧库或新库，不会留下半份；`manifest.json` 仍然最后写。**不再写 `postings.json`**，
+  重建时会把旧版本留下的那份删掉（56 MB 死重量）。
+- **不用 FTS5（AC-002 的语义前提）**：分词器已经产出查询要用的确切词（CJK bigram、折叠大小写的标识符、按字面查的 id），
+  `WHERE token = ?` 既充分又稳定；FTS5 会重新分词并用它自己的排序公式替掉本包的 BM25（`k1=1.2`、`b=0.75`、
+  `tf = 3·标题 + 2·符号 + 1·正文`）。**打分公式与字段权重一行未改**。
+- **查询按需读（AC-002 / AC-003）**：`loadIndex` 在插件内部被 `openIndex(dir)` 取代——每个查询词一次
+  `SELECT chunk_id, tf FROM postings WHERE token = ?`，`df` 用 `COUNT(*)` 现取，`chunkCount/averageLength/
+  lengths/titleTokens/symbolTokens` 从 `meta` 读；候选集是这些 postings ∪ 标题/符号命中 ∪ 字面包含 id 的 chunk，
+  只有要引用的命中才取正文。旧实现是"遍历所有 chunk 打分"，现在是"先找可能命中的 chunk 再打分"：
+  同一条命中式的算术完全相同，只是要算的 chunk 少了。
+- **排序不变的对照（AC-002）**：新增 `packages/dsh-knowledge-base/test/sqlite-index.test.ts` 的 TC-4601：
+  固定查询集（中文词、英文标识符、`AC-003` / `TC-4601` 这类 id）在"旧路径（`chunks.jsonl` + `postings.json`
+  的内存形态）"与 SQLite reader 上跑同一个 `searchIndex`，**top-10 chunk id 序列与分数逐条相等**；其中一条用例在
+  仓库自己的 **5,593 块**旧产物上跑同一组对照（迁移后该用例自行跳过：对照物不存在了）。TC-4608 统计一次检索
+  真正触达的 postings 行数（等于查询词 `df` 之和）、物化的 chunk 行数（只有引用到的命中），并断言耗时远低于 459 ms。
+- **旧格式自动重建一次（AC-004）**：没有 `kb.db`（旧的 `chunks.jsonl` + `postings.json`）或 `kb.db` 的
+  `meta.version` 不是本版本认识的 → `kb_search` 报告「索引为旧格式，需重建」并走与 `kb_index` **同一条**构建路径
+  重建一次（同一个冷却窗口与互斥约束），重建后正常作答；`kb_status` 只报告、不改盘。**损坏的 `kb.db` 不自动重建**：
+  报告"无法读取（索引损坏）"，检索拒绝作答并点名 `kb_index`（TC-4603 / TC-4604）。
+- **回归（AC-005）**：`kb_index` 的三种结论（`unchanged` / 覆盖变化 / 指纹刷新）语义不变；`kb.db` 在内容不变时
+  逐字节相同（对照用例照旧断言字节），`postings` 变化改由 `meta.postingsDigest` 判定；新增 `format` 变更种类
+  （旧格式迁移会重写倒排索引，不能被报成"未变"）。`loadIndex(dir)` 保留为 **deprecated 兼容层**（`scripts/kb.mjs`
+  在包外仍用旧形状，按需物化 chunks/postings）；插件自己的工具/命令/服务全部走 `openIndex`。新增 TC-4601..TC-4608；
+  两条旧用例按新读路径改写断言（"半行 `chunks.jsonl` 丢块"与"postings/chunks 不一致"在单库 + 原子 rename 后不再
+  存在：前者不再影响作答，后者换成"`kb.db` 损坏被拒绝"），理由写在用例里。
+- **使用者影响（升级后第一次检索）**：旧索引会在**首次 `kb_search`** 时自动重建一次（报告首行写"索引已自动更新"，
+  并说明"索引为旧格式，需重建"），然后按新存储作答；也可以先手动跑一次 `kb_index`。`chunks.jsonl` 仍在，
+  可以继续 diff / `grep`；`postings.json` 会被删除。
+
 ## [0.9.3] — 2026-12-03
 
 ### 修复 · TUI 打回不再二次追问：nvim-tui 的单浮窗槽会让提问浮窗一闪而过（`dsh-spec-gate`）

@@ -1,33 +1,38 @@
 /**
- * The index artifact: `.dsh/kb/{manifest.json,chunks.jsonl,postings.json}`.
+ * The index artifact: `.dsh/kb/{manifest.json,chunks.jsonl,kb.db}`.
  *
  * Three files, and the invariants that make them worth trusting:
  *
  *  - **Content-addressed ids.** A chunk's id is `<docId>:<from>-<to>` and a
  *    document's is `<kind>:<path>` — no timestamp, no counter, no clock. Two
  *    builds of an unchanged repository therefore produce byte-identical
- *    `chunks.jsonl`, and only `manifest.json`'s `builtAt` moves. That is what
- *    lets a reviewer diff a rebuild instead of re-reading it. A workspace whose
- *    fingerprint moved while its indexed content did not — or a build asked for
- *    a different set of sources than the manifest records — gets the manifest
- *    rewritten and those two files left alone.
- *  - **Nothing partial is ever visible.** Every file is written to a temporary
- *    sibling and renamed into place; `manifest.json` is written LAST, so a
+ *    `chunks.jsonl` and byte-identical `kb.db` contents, and only
+ *    `manifest.json`'s `builtAt` moves. That is what lets a reviewer diff a
+ *    rebuild instead of re-reading it. A workspace whose fingerprint moved while
+ *    its indexed content did not — or a build asked for a different set of
+ *    sources than the manifest records — gets the manifest rewritten and the two
+ *    content artifacts left alone.
+ *  - **Nothing partial is ever visible.** `chunks.jsonl` is written to a
+ *    temporary sibling and renamed; `kb.db` is built as `kb.db.tmp` in one
+ *    transaction and renamed over `kb.db`; `manifest.json` is written LAST, so a
  *    crash mid-build leaves the previous index (or no index) rather than a
- *    chunk list that does not match its postings. `postings.json` also carries
- *    the digest of the `chunks.jsonl` it was built from, so a torn pair is
- *    detected on load instead of silently answering from half an index.
- *  - **A torn tail is a number, not an exception.** `loadIndex` tolerates the
- *    truncated last line a crash leaves behind, drops it, and reports how many
- *    rows were dropped — a rebuild replaces the files together, so the next
- *    build cleans it up.
+ *    database that does not match its manifest. The database also records the
+ *    digest of the `chunks.jsonl` it was built from, and the pre-SQLite pair
+ *    (`chunks.jsonl` + `postings.json`) is recognised as an OLD format instead
+ *    of being silently answered from.
+ *  - **One storage format, one reader.** `kb.db` is a plain `node:sqlite`
+ *    database (`chunks`, `postings`, `meta`); a query reads the postings of its
+ *    own tokens instead of parsing the whole inverted index. `postings.json` —
+ *    56 MB of JSON parsed on every query — is no longer written, and the legacy
+ *    `loadIndex` survives only as a deprecated adapter for callers outside this
+ *    package (`scripts/kb.mjs`); see {@link loadIndex}.
  *
  * The rebuild never merges with the previous index: whenever the content changed
  * it replaces all three files together. A merge would keep a chunk of a file
  * that no longer exists, which is exactly the stale-fact failure a knowledge base
- * must not have. TWO exceptions write `manifest.json` alone, and both are taken
- * only when the computed chunk list and postings are byte-identical to the ones
- * on disk — so neither of them weakens the rule above:
+ * must not have. THREE exceptions write `manifest.json` alone, and all are taken
+ * only when the computed chunk list and postings are identical to the ones on
+ * disk — so none of them weakens the rule above:
  *
  *  - a fingerprint-only refresh, which records the workspace's new fingerprint
  *    (`changeKind: 'fingerprint'`);
@@ -35,6 +40,9 @@
  *    ones the manifest records (`changeKind: 'coverage'`), which happens when a
  *    partial (`only`) build is followed by a full one, or the other way round —
  *    see {@link buildIndex}.
+ *  - a format-only migration is NOT one of them: a missing/foreign `kb.db` means
+ *    the postings have to be written, so it rewrites the content artifacts
+ *    (`changeKind: 'format'`) and removes the legacy `postings.json`.
  *
  * @module dsh-knowledge-base/index-store
  */
@@ -53,10 +61,27 @@ import {
     type Layout,
     type Logger,
 } from 'dsh-eng-core'
+import {
+    CHUNKS_FILE,
+    DB_FILE,
+    KB_DB_VERSION,
+    KB_INDEX_VERSION,
+    MANIFEST_FILE,
+    POSTINGS_FILE,
+    type KbChunk,
+    type KbManifest,
+    type KbManifestSource,
+    type KbPostings,
+    type KbProblem,
+    type LoadedIndex,
+} from './artifact.js'
 import { indexDirOf as indexDirRelativeOf, type KbKind, type KnowledgeBaseConfig } from './config.js'
 import { indexFingerprint, indexSpecPath, type KbFingerprint } from './fingerprint.js'
 import { collectDocuments, type KbDocument, type KbSkipped, type KbSymbol, type SourceReport } from './sources.js'
 import { BM25_B, BM25_K1, tokenCounts, tokenize, type TokenizerOptions } from './search.js'
+import { digestPostings, readDbMeta, writeIndexDb } from './sqlite-store.js'
+import { openIndex } from './sqlite-reader.js'
+import { readAllChunks, readAllPostings } from './sqlite-bulk.js'
 
 // Re-exported so every surface compares with the SAME function: the CLI entry
 // point and any doctor read the manifest through this module, and a fingerprint
@@ -64,13 +89,12 @@ import { BM25_B, BM25_K1, tokenCounts, tokenize, type TokenizerOptions } from '.
 // false "过期" appears (see fingerprint.ts).
 export { indexFingerprint, indexSpecPath }
 export type { KbFingerprint }
+// The artifact's names and shapes have one definition (`artifact.ts`); they are
+// re-exported here because that is where every existing surface imports them
+// from (`dist/index-store.js`), and `scripts/kb.mjs` is outside this package.
+export { CHUNKS_FILE, DB_FILE, KB_INDEX_VERSION, MANIFEST_FILE, POSTINGS_FILE }
+export type { KbChunk, KbManifest, KbManifestSource, KbPostings, KbProblem, LoadedIndex }
 
-/** Index format version; a mismatch is reported, never silently tolerated. */
-export const KB_INDEX_VERSION = 1
-/** File names inside the index directory. */
-export const MANIFEST_FILE = 'manifest.json'
-export const CHUNKS_FILE = 'chunks.jsonl'
-export const POSTINGS_FILE = 'postings.json'
 /**
  * Longest chunk text. A minified or generated file can hold a single line of
  * hundreds of kilobytes; indexing it whole would make one chunk swamp a query's
@@ -78,82 +102,6 @@ export const POSTINGS_FILE = 'postings.json'
  * labelled in the text itself.
  */
 export const MAX_CHUNK_CHARS = 6_000
-
-/** One indexed chunk (one row of `chunks.jsonl`). */
-export interface KbChunk {
-    /** `<docId>:<from>-<to>` — content-addressed, timestamp-free. */
-    id: string
-    /** `<kind>:<path>`, plus `#<discriminator>` for derived documents. */
-    docId: string
-    kind: KbKind
-    /** Workspace-relative citation path. */
-    path: string
-    title: string
-    /** First line of `text` (1-based; for derived documents, of the summary). */
-    from: number
-    /** Last line of `text` (inclusive). */
-    to: number
-    text: string
-    /** Symbols declared inside `[from, to]`, when the extractors reported any. */
-    symbols?: KbSymbol[]
-}
-
-/** One source row of the manifest. */
-export interface KbManifestSource {
-    id: string
-    kind: KbKind
-    documents: number
-    chunks: number
-    /** Files (or ledger rows) this source could not fully cover, with reasons. */
-    skipped: KbSkipped[]
-}
-
-/** The manifest: what the index is, what it covered, and what it knows it missed. */
-export interface KbManifest {
-    version: number
-    builtAt: string
-    /**
-     * The workspace state the index was built at, plus the rule that produced it
-     * (`algorithm`/`excludes`, optional only so manifests written before this
-     * declaration still load). A reader that does not have this package's code
-     * recomputes with exactly these exclusions instead of guessing.
-     */
-    fingerprint: KbFingerprint
-    sources: KbManifestSource[]
-    totals: {
-        documents: number
-        chunks: number
-        skipped: number
-    }
-    /**
-     * Set when the index itself knows it is incomplete (a truncated walk, a
-     * partial `only` build, a source that could not read its own artifact).
-     * "Search found nothing" and "search never looked" must not look the same.
-     */
-    staleness?: { reason: string }
-}
-
-/** The inverted index plus the statistics BM25 needs. */
-export interface KbPostings {
-    version: number
-    k1: number
-    b: number
-    /** SHA-256 of the `chunks.jsonl` this postings file was built from. */
-    chunksDigest: string
-    chunkCount: number
-    totalTokens: number
-    averageLength: number
-    /** Token count per chunk (BM25's document length). */
-    lengths: Record<string, number>
-    /** Number of chunks a token occurs in (BM25's document frequency). */
-    documentFrequency: Record<string, number>
-    /** token → chunk id → term frequency in the body. */
-    postings: Record<string, Record<string, number>>
-    /** chunk id → title tokens (duplicates = term frequency). */
-    titleTokens: Record<string, string[]>
-    /** chunk id → symbol-name tokens (duplicates = term frequency). */
-    symbolTokens: Record<string, string[]>
-}
 
 /** Inputs of {@link buildIndex}. */
 export interface BuildInput {
@@ -185,15 +133,19 @@ export interface BuildInput {
  * 3. `'content'` — the chunk list bytes differ: the indexed content moved.
  * 4. `'postings'` — the chunk list is byte-identical, the inverted index is not
  *    (the tokenizer/scoring configuration changed).
- * 5. `'forced'` — the caller asked for a rewrite (`force: true`) while nothing
+ * 5. `'format'` — the content and coverage are the same, but the artifact is not
+ *    in the current storage format (a pre-SQLite `chunks.jsonl`/`postings.json`
+ *    pair, or a `kb.db` whose `meta.version` this build does not speak): the
+ *    postings had to be written to `kb.db`, so this is never "unchanged".
+ * 6. `'forced'` — the caller asked for a rewrite (`force: true`) while nothing
  *    substantive was different; it outranks `'fingerprint'` because an explicit
  *    force is never a refresh on the build's own initiative.
- * 6. `'fingerprint'` — the indexed content did not change, but the workspace's
+ * 7. `'fingerprint'` — the indexed content did not change, but the workspace's
  *    recorded fingerprint had moved, so the manifest was refreshed on the build's
  *    own initiative.
- * 7. `'unchanged'` — nothing differs; nothing is written, not one byte.
+ * 8. `'unchanged'` — nothing differs; nothing is written, not one byte.
  */
-export type ChangeKind = 'unchanged' | 'created' | 'coverage' | 'content' | 'postings' | 'forced' | 'fingerprint'
+export type ChangeKind = 'unchanged' | 'created' | 'coverage' | 'content' | 'postings' | 'format' | 'forced' | 'fingerprint'
 
 /** What a build asked for versus what the previous manifest recorded. */
 export interface CoverageChange {
@@ -214,8 +166,8 @@ export interface BuildResult {
     changed: boolean
     changeKind: ChangeKind
     /**
-     * Whether `chunks.jsonl` and `postings.json` were (re)written. `false` means
-     * only `manifest.json` moved — the case for `'fingerprint'` and for a
+     * Whether `chunks.jsonl` and `kb.db` were (re)written. `false` means only
+     * `manifest.json` moved — the case for `'fingerprint'` and for a
      * `'coverage'` change whose computed bytes already match the ones on disk.
      */
     artifactsWritten: boolean
@@ -225,36 +177,7 @@ export interface BuildResult {
     fingerprint: KbFingerprint
     /** Structural problems (a duplicate document id, a version bump…). */
     problems: string[]
-    files: { manifest: string; chunks: string; postings: string }
-}
-
-/** One thing that went wrong while loading an index. */
-export interface KbProblem {
-    message: string
-    /** `true` when the index cannot be answered from as it is. */
-    fatal: boolean
-}
-
-/** The loaded index, plus what could not be read. */
-export interface LoadedIndex {
-    dir: string
-    manifest?: KbManifest
-    chunks: KbChunk[]
-    postings?: KbPostings
-    /** Chunk rows that were dropped (torn tail, invalid row). */
-    droppedChunks: number
-    /**
-     * What could not be read, and whether answering around it is possible.
-     *
-     * A truncated last line explains a postings/chunks mismatch and is warned
-     * about (`fatal: false`); a mismatch with no dropped row cannot be
-     * explained that way — the chunk list was replaced or appended to — and is
-     * fatal, because the inverted index then describes a different document set
-     * than the one being searched.
-     */
-    problems: KbProblem[]
-    /** Total size of the three files (0 when nothing exists). */
-    totalBytes: number
+    files: { manifest: string; chunks: string; db: string }
 }
 
 /** Binary (locale-independent) compare. */
@@ -397,18 +320,6 @@ export function serializeChunks(chunks: readonly KbChunk[]): string {
     return `${chunks.map((chunk) => JSON.stringify(chunk)).join('\n')}\n`
 }
 
-/** Serialise `postings.json` (compact, sorted keys, no clock). */
-export function serializePostings(postings: KbPostings): string {
-    return `${JSON.stringify(postings)}\n`
-}
-
-/** Whether a parsed value looks like a manifest. */
-function isManifest(value: unknown): value is KbManifest {
-    if (typeof value !== 'object' || value === null) return false
-    const record = value as Record<string, unknown>
-    return typeof record['version'] === 'number' && typeof record['builtAt'] === 'string' && Array.isArray(record['sources'])
-}
-
 /**
  * Whether a parsed value carries the facts a stored fingerprint is compared by.
  *
@@ -497,125 +408,114 @@ function sameCoverage(recorded: string[] | undefined, requested: readonly string
     return seen.length === wanted.length && seen.every((id, index) => id === wanted[index])
 }
 
-/** Whether a parsed value looks like a chunk row. */
-function isChunk(value: unknown): value is KbChunk {
-    if (typeof value !== 'object' || value === null) return false
-    const record = value as Record<string, unknown>
-    return (
-        typeof record['id'] === 'string' &&
-        typeof record['docId'] === 'string' &&
-        typeof record['kind'] === 'string' &&
-        typeof record['path'] === 'string' &&
-        typeof record['title'] === 'string' &&
-        typeof record['from'] === 'number' &&
-        typeof record['to'] === 'number' &&
-        typeof record['text'] === 'string'
-    )
+/**
+ * DEPRECATED compatibility loader: `openIndex` plus the old whole-index shape.
+ *
+ * `scripts/kb.mjs` (the human/CI entry point) lives outside this package's change
+ * boundary and calls `loadIndex(dir)` and then `searchIndex({ chunks, postings })`.
+ * Rather than break that surface — or reach across the boundary to rewrite it —
+ * this adapter opens the SAME `kb.db` and materialises `chunks` / `postings` as
+ * lazy getters, from the database, only when a caller actually touches them.
+ *
+ * The plugin's own paths (`kb_index` / `kb_search` / `kb_status` / `/kb` / IM)
+ * use {@link openIndex} and never pay this cost; it exists because a public entry
+ * point outside this package still speaks the old shape.
+ * @deprecated use `openIndex(dir)` from `./sqlite-reader.js` and query the reader.
+ * @param dir - absolute index directory.
+ * @returns the opened index, with `chunks`/`postings` materialised on first access.
+ */
+export function loadIndex(dir: string) {
+    const opened = openIndex(dir)
+    let chunks: KbChunk[] | undefined
+    let postings: KbPostings | undefined
+    return {
+        ...opened,
+        get chunks(): KbChunk[] {
+            if (chunks === undefined) {
+                if (opened.format !== 'current') throw new Error(`索引不是当前格式（${opened.format}）：先 kb_index 重建，再读取块列表`)
+                chunks = readAllChunks(dir)
+            }
+            return chunks
+        },
+        get postings(): KbPostings {
+            if (postings === undefined) {
+                if (opened.format !== 'current') throw new Error(`索引不是当前格式（${opened.format}）：先 kb_index 重建，再读取倒排索引`)
+                postings = readAllPostings(dir)
+            }
+            return postings
+        },
+    }
 }
 
-/** Whether a parsed value looks like a postings document. */
-function isPostings(value: unknown): value is KbPostings {
-    if (typeof value !== 'object' || value === null) return false
-    const record = value as Record<string, unknown>
-    return (
-        typeof record['chunkCount'] === 'number' &&
-        typeof record['averageLength'] === 'number' &&
-        typeof record['chunksDigest'] === 'string' &&
-        typeof record['lengths'] === 'object' &&
-        record['lengths'] !== null &&
-        typeof record['postings'] === 'object' &&
-        record['postings'] !== null &&
-        typeof record['documentFrequency'] === 'object' &&
-        record['documentFrequency'] !== null
-    )
+/** The facts a build compares with the artifact on disk (precedence: {@link ChangeKind}). */
+interface ChangeFacts {
+    created: boolean
+    coverageChanged: boolean
+    contentChanged: boolean
+    dbCurrent: boolean
+    postingsChanged: boolean
+    forced: boolean
+    fingerprintMoved: boolean
+}
+
+/** The strongest change fact, in the documented precedence order. */
+function changeKindOf(facts: ChangeFacts): ChangeKind {
+    if (facts.created) return 'created'
+    if (facts.coverageChanged) return 'coverage'
+    if (facts.contentChanged) return 'content'
+    if (!facts.dbCurrent) return 'format'
+    if (facts.postingsChanged) return 'postings'
+    if (facts.forced) return 'forced'
+    if (facts.fingerprintMoved) return 'fingerprint'
+    return 'unchanged'
+}
+
+/** What one build publishes (paths and bytes are already computed). */
+interface PublishInput {
+    dir: string
+    files: { manifest: string; chunks: string; db: string }
+    manifestText: string
+    chunksText: string
+    chunks: readonly KbChunk[]
+    postings: KbPostings
+    chunksDigest: string
+    postingsDigest: string
+    bytesMoved: boolean
+    changeKind: ChangeKind
+}
+
+/** Delete the pre-SQLite inverted index once `kb.db` exists (best effort). */
+function removeLegacyPostings(file: string): void {
+    try {
+        fs.rmSync(file, { force: true })
+    } catch {
+        // A read-only leftover must not fail the build; kb.db is authoritative.
+    }
 }
 
 /**
- * Load an index directory, tolerating a torn tail.
- * @param dir - absolute index directory.
- * @returns the manifest, chunks, postings and every problem found.
+ * Write what this build changed, in the order a crash can survive.
+ *
+ * The manifest is always written (that is what makes the recorded coverage and
+ * fingerprint true again); the two content artifacts only when their computed
+ * bytes differ from the ones on disk, a format migration needs them, or the
+ * caller asked for a rewrite. Order: chunk list, then the database that describes
+ * it, then the manifest that commits to both — a crash in between leaves the old
+ * manifest pointing at an index the digest check flags, never a torn pair.
+ * @param input - the computed artifact and the change it represents.
+ * @returns whether the two content artifacts were (re)written.
  */
-export function loadIndex(dir: string): LoadedIndex {
-    const problems: KbProblem[] = []
-    const manifestFile = path.join(dir, MANIFEST_FILE)
-    const chunksFile = path.join(dir, CHUNKS_FILE)
-    const postingsFile = path.join(dir, POSTINGS_FILE)
-    const manifestText = readText(manifestFile)
-    const chunksText = readText(chunksFile)
-    const postingsText = readText(postingsFile)
-
-    let manifest: KbManifest | undefined
-    if (manifestText === undefined) {
-        problems.push({ message: `缺少 ${MANIFEST_FILE}`, fatal: true })
-    } else {
-        try {
-            const parsed: unknown = JSON.parse(manifestText)
-            if (isManifest(parsed)) manifest = parsed
-            else problems.push({ message: `${MANIFEST_FILE} 结构不可识别（缺少 version/builtAt/sources）`, fatal: true })
-        } catch {
-            problems.push({ message: `${MANIFEST_FILE} 不是合法 JSON`, fatal: true })
-        }
+function publish(input: PublishInput): boolean {
+    if (input.changeKind === 'unchanged') return false
+    ensureDir(input.dir)
+    const writeArtifacts = input.changeKind === 'created' || input.bytesMoved || input.changeKind === 'forced'
+    if (writeArtifacts) {
+        writeTextAtomic(input.files.chunks, input.chunksText)
+        writeIndexDb({ dir: input.dir, chunks: input.chunks, postings: input.postings, chunksDigest: input.chunksDigest, postingsDigest: input.postingsDigest })
+        removeLegacyPostings(path.join(input.dir, POSTINGS_FILE))
     }
-
-    const chunks: KbChunk[] = []
-    let droppedChunks = 0
-    if (chunksText !== undefined) {
-        for (const line of chunksText.split('\n')) {
-            const trimmed = line.trim()
-            if (trimmed === '') continue
-            try {
-                const parsed: unknown = JSON.parse(trimmed)
-                if (isChunk(parsed)) chunks.push(parsed)
-                else droppedChunks += 1
-            } catch {
-                droppedChunks += 1
-            }
-        }
-    } else {
-        problems.push({ message: `缺少 ${CHUNKS_FILE}`, fatal: true })
-    }
-
-    let postings: KbPostings | undefined
-    if (postingsText === undefined) {
-        problems.push({ message: `缺少 ${POSTINGS_FILE}`, fatal: true })
-    } else {
-        try {
-            const parsed: unknown = JSON.parse(postingsText)
-            if (isPostings(parsed)) postings = parsed
-            else problems.push({ message: `${POSTINGS_FILE} 结构不可识别`, fatal: true })
-        } catch {
-            problems.push({ message: `${POSTINGS_FILE} 不是合法 JSON`, fatal: true })
-        }
-    }
-    if (droppedChunks > 0) {
-        problems.push({
-            message: `${CHUNKS_FILE} 有 ${droppedChunks} 行无法解析（崩溃留下的半行已被跳过）：这些块不在索引里`,
-            fatal: false,
-        })
-    }
-    if (postings !== undefined && chunksText !== undefined && postings.chunksDigest !== sha256(chunksText)) {
-        // A torn tail explains the mismatch; anything else means the chunk list
-        // was replaced or appended to and the inverted index is about a
-        // different document set.
-        problems.push({
-            message:
-                `${POSTINGS_FILE} 与 ${CHUNKS_FILE} 不一致（上一次重建可能中断）：倒排索引对应的不是当前的块列表` +
-                (droppedChunks > 0 ? '——上面的半行就是原因' : ''),
-            fatal: droppedChunks === 0,
-        })
-    }
-    if (manifest !== undefined && manifest.version !== KB_INDEX_VERSION) {
-        problems.push({ message: `${MANIFEST_FILE} 的版本是 ${manifest.version}，本插件是 ${KB_INDEX_VERSION}：请重建索引`, fatal: true })
-    }
-    let totalBytes = 0
-    for (const file of [manifestFile, chunksFile, postingsFile]) {
-        try {
-            totalBytes += fs.statSync(file).size
-        } catch {
-            // absent: nothing to add
-        }
-    }
-    return { dir, ...(manifest === undefined ? {} : { manifest }), chunks, ...(postings === undefined ? {} : { postings }), droppedChunks, problems, totalBytes }
+    writeTextAtomic(input.files.manifest, input.manifestText)
+    return writeArtifacts
 }
 
 /**
@@ -678,8 +578,13 @@ export function buildIndex(input: BuildInput): BuildResult {
     }
     const postings = buildPostings(chunks, config.tokenizer)
     const chunksText = serializeChunks(chunks)
-    postings.chunksDigest = sha256(chunksText)
-    const postingsText = serializePostings(postings)
+    const chunksDigest = sha256(chunksText)
+    postings.chunksDigest = chunksDigest
+    // The digest of what goes into `kb.db` replaces the byte comparison the old
+    // `postings.json` allowed: without it, "the chunk list did not move but the
+    // inverted index did" would be undetectable, and an unchanged build could not
+    // be told from one that has to rewrite the postings.
+    const postingsDigest = digestPostings(postings)
 
     const reports: SourceReport[] = collected.reports.map((report) => ({
         ...report,
@@ -715,12 +620,17 @@ export function buildIndex(input: BuildInput): BuildResult {
     }
     const manifestText = `${JSON.stringify(manifest, undefined, 2)}\n`
 
-    const files = { manifest: path.join(dir, MANIFEST_FILE), chunks: path.join(dir, CHUNKS_FILE), postings: path.join(dir, POSTINGS_FILE) }
+    const files = { manifest: path.join(dir, MANIFEST_FILE), chunks: path.join(dir, CHUNKS_FILE), db: path.join(dir, DB_FILE) }
     const previousManifest = readText(files.manifest)
     const previousChunks = readText(files.chunks)
-    const previousPostings = readText(files.postings)
+    const previousDb = readDbMeta(dir)
     const contentChanged = previousChunks !== chunksText
-    const postingsChanged = previousPostings !== postingsText
+    // A database this build does not speak (missing, or written by a format this
+    // version has no reader for) means the postings must be written again; the
+    // same database with a different `postingsDigest` means the tokeniser or the
+    // scoring constants moved while the chunk list did not.
+    const dbCurrent = previousDb !== undefined && previousDb.version === KB_DB_VERSION
+    const postingsChanged = !dbCurrent || previousDb.postingsDigest !== postingsDigest
     const created = previousManifest === undefined
     // The change detection must agree with the freshness judgement every reader
     // makes (`stalenessOf` below, used by `kb_search` / `kb_status`). A tracked
@@ -738,42 +648,32 @@ export function buildIndex(input: BuildInput): BuildResult {
     // produces exactly the artifact a full build produces — so a manifest that
     // claimed partial coverage stayed partial forever (and a request for partial
     // coverage was never recorded at all), while `kb_status` kept describing the
-    // index as narrower than what it actually held. Precedence (see
-    // {@link ChangeKind}): created > coverage > content > postings > forced >
-    // fingerprint > unchanged.
+    // index as narrower than what it actually held.
     const recorded = !created ? recordedCoverage(previousManifest) : undefined
     const coverageChanged = !created && !sameCoverage(recorded, requestedCoverage)
     const bytesMoved = contentChanged || postingsChanged
-    let changeKind: ChangeKind = 'unchanged'
-    if (created) changeKind = 'created'
-    else if (coverageChanged) changeKind = 'coverage'
-    else if (contentChanged) changeKind = 'content'
-    else if (postingsChanged) changeKind = 'postings'
-    else if (input.force === true) changeKind = 'forced'
-    else if (fingerprintMovedNow) changeKind = 'fingerprint'
+    const changeKind = changeKindOf({
+        created,
+        coverageChanged,
+        contentChanged,
+        dbCurrent,
+        postingsChanged,
+        forced: input.force === true,
+        fingerprintMoved: fingerprintMovedNow,
+    })
     const changed = changeKind !== 'unchanged'
-    // Which files this build rewrites. The manifest always is (that is what makes
-    // the recorded coverage and fingerprint true again); the two content artifacts
-    // only when their computed bytes differ from the ones on disk, or when the
-    // caller asked for a rewrite.
-    //
-    // A fingerprint-only or coverage-only change skips them on purpose: this
-    // branch is taken exactly when the computed chunk list and postings are
-    // byte-identical to the ones on disk, and leaving them untouched is what
-    // keeps "two builds of an unchanged repository produce identical bytes" true
-    // down to the file mtime.
-    const writeArtifacts = changed && (created || bytesMoved || changeKind === 'forced')
-    if (changed) {
-        ensureDir(dir)
-        // Order matters: the chunk list first, then the index that describes it,
-        // then the manifest that commits to both. A crash in between leaves the
-        // old manifest pointing at an index the digest check will flag.
-        if (writeArtifacts) {
-            writeTextAtomic(files.chunks, chunksText)
-            writeTextAtomic(files.postings, postingsText)
-        }
-        writeTextAtomic(files.manifest, manifestText)
-    }
+    const artifactsWritten = publish({
+        dir,
+        files,
+        manifestText,
+        chunksText,
+        chunks,
+        postings,
+        chunksDigest,
+        postingsDigest,
+        bytesMoved,
+        changeKind,
+    })
     return {
         dir,
         manifest,
@@ -782,7 +682,7 @@ export function buildIndex(input: BuildInput): BuildResult {
         reports,
         changed,
         changeKind,
-        artifactsWritten: writeArtifacts,
+        artifactsWritten,
         ...(changeKind === 'coverage'
             ? { coverageChange: { ...(recorded === undefined ? {} : { recorded }), requested: requestedCoverage } }
             : {}),
@@ -803,6 +703,8 @@ export function describeChange(kind: ChangeKind): string {
             return '内容有变化（块列表已重写）'
         case 'postings':
             return '分词/索引配置有变化（倒排索引已重写，块列表字节未变）'
+        case 'format':
+            return '索引存储格式已升级到 kb.db（倒排索引已写入数据库、旧的 postings.json 已移除；块列表字节未变）'
         case 'forced':
             return 'force=true：按请求重写'
         case 'fingerprint':

@@ -1,21 +1,20 @@
 /**
- * Deterministic retrieval: tokenisation, BM25 scoring, filters, reasons.
+ * Deterministic retrieval: BM25 scoring, candidate discovery, filters, reasons.
  *
  * Nothing here touches the filesystem, a clock or a model. The index is an
- * argument, the answer is a pure function of it, and two runs over the same
- * index and query return the same hits in the same order — which is what makes
- * an answer auditable after the fact.
+ * {@link IndexReader} — an argument that answers one question at a time — and the
+ * answer is a pure function of what it returns, so two runs over the same index
+ * and query produce the same hits in the same order, which is what makes an
+ * answer auditable after the fact.
  *
  * The choices, and their trade-offs:
- *  - **Tokenisation.** ASCII/Latin words are case-folded and dropped when
- *    shorter than `minTokenLength`. CJK text is indexed as **overlapping
- *    bigrams** (`登录失败` → `登录`, `录失`, `失败`) when `cjkBigrams` is on:
- *    CJK has no spaces, and a whole-run token would mean a query only matches a
- *    document that contains the identical run — `登录` would miss `登录失败`.
- *    A one-character CJK run is kept as a one-character token (otherwise a
- *    single-character keyword could never be found). With `cjkBigrams` off, a
- *    CJK run is one token and only an identical run matches: the caller has
- *    chosen exactness over recall.
+ *  - **Cost follows the query, not the index.** The old ranking walked every
+ *    chunk; this one first collects the chunks that can possibly match — the
+ *    postings of each query token, the chunks whose title/symbol tokens contain
+ *    it, and the chunks that literally contain a queried id — and then scores
+ *    only those. The scoring arithmetic itself is UNCHANGED (see below): a
+ *    smaller candidate set is the only difference, and the parity test pins the
+ *    top-10 order against the old full walk.
  *  - **Scoring: BM25** with `k1 = 1.2`, `b = 0.75`, IDF = `ln(1 + (N - df +
  *    0.5)/(df + 0.5))`, and field boosts folded into the term frequency
  *    (BM25F-style: `tf = 3·tf_title + 2·tf_symbols + 1·tf_body` by default)
@@ -41,9 +40,13 @@
  */
 
 import { LEGACY_TRAIL_DIR } from 'dsh-eng-core'
-import type { KbChunk, KbPostings } from './index-store.js'
+import type { IndexReader, KbChunk, KbPostings } from './artifact.js'
+import { memoryReaderOf } from './memory-reader.js'
+import { containsId, definesId, idLikeTokens, tokenize, type TokenizerOptions } from './tokenize.js'
 import type { KbFieldBoosts } from './config.js'
 import type { SelfHealInfo } from './freshness.js'
+
+export { containsId, definesId, idLikeTokens, tokenCounts, tokenize, type TokenizerOptions } from './tokenize.js'
 
 /** BM25 term-frequency saturation. */
 export const BM25_K1 = 1.2
@@ -55,152 +58,6 @@ export const EXACT_ID_BONUS = 8
 export const SNIPPET_MAX_CHARS = 400
 /** Lines kept around the first matching line of a snippet. */
 export const SNIPPET_LINES = 3
-
-/** Tokenisation options (a subset of the plugin configuration). */
-export interface TokenizerOptions {
-    cjkBigrams: boolean
-    minTokenLength: number
-}
-
-/** Case-insensitive membership test for ASCII word characters. */
-function isWordChar(character: string): boolean {
-    return (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9') || character === '_'
-}
-
-/** Whether a character is a CJK ideograph or kana (BMP only). */
-function isCjk(character: string): boolean {
-    const code = character.codePointAt(0) ?? 0
-    return (
-        (code >= 0x3400 && code <= 0x4dbf) || // CJK extension A
-        (code >= 0x4e00 && code <= 0x9fff) || // CJK unified ideographs
-        (code >= 0xf900 && code <= 0xfaff) || // CJK compatibility ideographs
-        (code >= 0x3040 && code <= 0x30ff) // hiragana + katakana
-    )
-}
-
-/**
- * Tokenise text into the tokens the index stores and queries use.
- * @param text - any text (title, symbols, body, query).
- * @param options - `cjkBigrams` and `minTokenLength`.
- * @returns the tokens, in reading order (duplicates preserved: they are term frequencies).
- */
-export function tokenize(text: string, options: TokenizerOptions): string[] {
-    const lower = text.toLowerCase()
-    const tokens: string[] = []
-    let index = 0
-    while (index < lower.length) {
-        const character = lower[index] as string
-        if (isCjk(character)) {
-            let end = index
-            while (end < lower.length && isCjk(lower[end] as string)) end += 1
-            const run = lower.slice(index, end)
-            if (options.cjkBigrams) {
-                if (run.length === 1) tokens.push(run)
-                else for (let offset = 0; offset + 1 < run.length; offset += 1) tokens.push(run.slice(offset, offset + 2))
-            } else if (run.length >= options.minTokenLength) {
-                tokens.push(run)
-            }
-            index = end
-            continue
-        }
-        if (isWordChar(character)) {
-            let end = index
-            while (end < lower.length && isWordChar(lower[end] as string)) end += 1
-            const word = lower.slice(index, end)
-            if (word.length >= options.minTokenLength) tokens.push(word)
-            index = end
-            continue
-        }
-        index += 1
-    }
-    return tokens
-}
-
-/** Token counts of one text (the postings' shape). */
-export function tokenCounts(text: string, options: TokenizerOptions): Map<string, number> {
-    const counts = new Map<string, number>()
-    for (const token of tokenize(text, options)) counts.set(token, (counts.get(token) ?? 0) + 1)
-    return counts
-}
-
-/**
- * Id-like tokens in a query (`AC-003`, `R-7`, `ADR-0002`, `TC-001`, `GATE-…`,
- * `RCP-…`, `add-health-endpoint-20260928-153000`).
- *
- * Deliberately broader than the suite's id vocabulary: the rule is "a run that
- * looks like `letters-digits…`", because a repository's own ids (`TC-12`,
- * `BUG-9`) deserve the same deterministic lookup as the suite's, and a false
- * positive only costs a scan (the bonus still requires a literal hit).
- * @param query - the raw query text.
- * @returns lowercased id-like tokens, in reading order, de-duplicated.
- */
-export function idLikeTokens(query: string): string[] {
-    const matches = query.match(/[A-Za-z][A-Za-z0-9_]*-\d[A-Za-z0-9_.-]*/g) ?? []
-    const seen = new Set<string>()
-    const out: string[] = []
-    for (const match of matches) {
-        const token = match.toLowerCase()
-        if (seen.has(token)) continue
-        seen.add(token)
-        out.push(token)
-    }
-    return out
-}
-
-/** Binary (locale-independent) string compare, for deterministic ordering. */
-function compareText(left: string, right: string): number {
-    if (left < right) return -1
-    if (left > right) return 1
-    return 0
-}
-
-/**
- * Whether `text` contains `literal` as a whole id (case-insensitive).
- *
- * The boundary rule is "not adjacent to an ASCII word character", so `AC-002`
- * matches `AC-002` and `AC-0021` does not, and `M-7` does not match `SEM-7`.
- */
-export function containsId(text: string, literal: string): boolean {
-    return occurrenceOf(text, literal) !== undefined
-}
-
-/** Id-like runs inside a line (`AC-002`, `RCP-2026…`, a mission id). */
-const ID_RUN = /[A-Za-z][A-Za-z0-9_]*-\d[A-Za-z0-9_.-]*/g
-
-/**
- * Whether one line SAYS something about the id (rather than listing it).
- *
- * `| AC-002 | 端口占用时启动失败 |` defines the criterion; `验收标准 id：
- * AC-001 AC-002` only enumerates ids. Both contain the literal, so a plain
- * "contains the id" bonus cannot tell them apart and the shorter list row would
- * win on length normalisation — which is exactly the wrong answer for "what is
- * AC-002". The rule therefore is: after the id on that line, is there prose left
- * once the other ids and separators are removed?
- * @param line - one line of a chunk.
- * @param literal - the lowercased id token.
- */
-export function definesId(line: string, literal: string): boolean {
-    const at = occurrenceOf(line, literal)
-    if (at === undefined) return false
-    const rest = line.slice(at + literal.length)
-    const prose = rest.replace(ID_RUN, ' ').replace(/[^A-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff]+/g, ' ').trim()
-    return prose.length >= 2
-}
-
-/** Index of the first boundary-correct occurrence of `literal` (or `undefined`). */
-function occurrenceOf(text: string, literal: string): number | undefined {
-    const haystack = text.toLowerCase()
-    let from = 0
-    for (;;) {
-        const at = haystack.indexOf(literal, from)
-        if (at < 0) return undefined
-        const before = at === 0 ? '' : (haystack[at - 1] as string)
-        const afterIndex = at + literal.length
-        const after = afterIndex >= haystack.length ? '' : (haystack[afterIndex] as string)
-        if ((before === '' || !isWordChar(before)) && (after === '' || !isWordChar(after))) return at
-        from = at + 1
-    }
-}
 
 /** Which fields a query token hit. */
 export interface MatchField {
@@ -244,8 +101,12 @@ export interface SearchOutcome {
 
 /** Inputs of {@link searchIndex}. */
 export interface SearchInput {
-    chunks: readonly KbChunk[]
-    postings: KbPostings
+    /** The index to rank against: every fact BM25 needs, asked for on demand. */
+    reader?: IndexReader
+    /** @deprecated in-memory chunk list; only the legacy input path (and tests) uses it. */
+    chunks?: readonly KbChunk[]
+    /** @deprecated in-memory inverted index; only the legacy input path (and tests) uses it. */
+    postings?: KbPostings
     query: string
     limit: number
     maxLimit: number
@@ -272,120 +133,39 @@ export function chunkBelongsToMission(chunk: KbChunk, missionId: string, trailDi
     return containsId(chunk.text, missionId)
 }
 
-/** Rank the index for one query. Pure: the same input always yields the same output. */
-export function searchIndex(input: SearchInput): SearchOutcome {
-    const tokens: string[] = []
-    const seen = new Set<string>()
-    for (const token of tokenize(input.query, input.tokenizer)) {
-        if (seen.has(token)) continue
-        seen.add(token)
-        tokens.push(token)
-    }
-    const idTokens = idLikeTokens(input.query)
-    const limit = Math.max(1, Math.min(Math.floor(input.limit), input.maxLimit))
-    const limitClamped = Math.floor(input.limit) > input.maxLimit
-
-    const matches = (chunk: KbChunk): boolean => {
-        if (input.kinds !== undefined && input.kinds.length > 0 && !input.kinds.includes(chunk.kind)) return false
-        if (input.pathPrefix !== undefined && input.pathPrefix !== '' && !chunk.path.startsWith(input.pathPrefix)) return false
-        if (input.missionId !== undefined && input.missionId !== '' && !chunkBelongsToMission(chunk, input.missionId, input.trailDir)) return false
-        return true
-    }
-
-    const titleTokens = input.postings.titleTokens
-    const symbolTokens = input.postings.symbolTokens
-    const totalChunks = input.postings.chunkCount
-    const averageLength = input.postings.averageLength > 0 ? input.postings.averageLength : 1
-
-    interface Scored {
-        chunk: KbChunk
-        score: number
-        reasons: MatchField[]
-        exactIds: string[]
-    }
-    const scored: Scored[] = []
-    let candidates = 0
-
-    for (const chunk of input.chunks) {
-        if (!matches(chunk)) continue
-        const title = own(titleTokens, chunk.id) ?? []
-        const symbols = own(symbolTokens, chunk.id) ?? []
-        const titleHits: string[] = []
-        const symbolHits: string[] = []
-        const bodyHits: string[] = []
-        let score = 0
-        for (const token of tokens) {
-            const inTitle = countOf(title, token)
-            const inSymbols = countOf(symbols, token)
-            const inBody = own(own(input.postings.postings, token), chunk.id) ?? 0
-            if (inTitle === 0 && inSymbols === 0 && inBody === 0) continue
-            if (inTitle > 0) titleHits.push(token)
-            if (inSymbols > 0) symbolHits.push(token)
-            if (inBody > 0) bodyHits.push(token)
-            const weighted =
-                input.boosts.title * inTitle + input.boosts.symbols * inSymbols + input.boosts.body * inBody
-            const documentFrequency = own(input.postings.documentFrequency, token) ?? 0
-            const idf = Math.log(1 + (totalChunks - documentFrequency + 0.5) / (documentFrequency + 0.5))
-            const length = own(input.postings.lengths, chunk.id) ?? 0
-            const normalisation = BM25_K1 * (1 - BM25_B + (BM25_B * length) / averageLength)
-            score += (idf * (weighted * (BM25_K1 + 1))) / (weighted + normalisation)
-        }
-        const exactIds: string[] = []
-        if (idTokens.length > 0) {
-            const haystack = `${chunk.title}\n${(chunk.symbols ?? []).map((symbol) => symbol.name).join('\n')}\n${chunk.text}`
-            for (const id of idTokens) {
-                if (!containsId(haystack, id)) continue
-                exactIds.push(id)
-                // A chunk that DEFINES the id (the line carries prose about it)
-                // outranks one that merely lists it: see `definesId`.
-                if (chunk.text.split('\n').some((line) => definesId(line, id))) score += EXACT_ID_BONUS
-            }
-        }
-        const reasons: MatchField[] = []
-        if (titleHits.length > 0) reasons.push({ field: 'title', tokens: titleHits })
-        if (symbolHits.length > 0) reasons.push({ field: 'symbols', tokens: symbolHits })
-        if (bodyHits.length > 0) reasons.push({ field: 'body', tokens: bodyHits })
-        if (reasons.length === 0 && exactIds.length === 0) continue
-        candidates += 1
-        score += EXACT_ID_BONUS * exactIds.length
-        scored.push({ chunk, score, reasons, exactIds })
-    }
-
-    scored.sort((left, right) => right.score - left.score || compareText(left.chunk.id, right.chunk.id))
-    const hits: SearchHit[] = scored.slice(0, limit).map((entry) => ({
-        chunk: entry.chunk,
-        score: entry.score,
-        reasons: entry.reasons,
-        exactIds: entry.exactIds,
-        snippet: snippetOf(entry.chunk, tokens, idTokens, input.tokenizer),
-    }))
-    return {
-        query: input.query,
-        tokens,
-        idTokens,
-        hits,
-        scored: scored.length,
-        candidates,
-        totalChunks,
-        limit,
-        limitClamped,
-        filters: {
-            ...(input.kinds === undefined || input.kinds.length === 0 ? {} : { kinds: [...input.kinds] }),
-            ...(input.pathPrefix === undefined || input.pathPrefix === '' ? {} : { pathPrefix: input.pathPrefix }),
-            ...(input.missionId === undefined || input.missionId === '' ? {} : { missionId: input.missionId }),
-        },
-    }
+/** What the exact-id pass found for one chunk. */
+interface ExactEntry {
+    ids: string[]
+    /** `EXACT_ID_BONUS` per literal hit, doubled for the chunk that defines it. */
+    bonus: number
 }
 
-/**
- * Own-property lookup on a JSON-parsed map.
- *
- * `postings.json` and `chunks.jsonl` are read back with `JSON.parse`, so their
- * objects inherit `Object.prototype`: `postings['constructor']` is a FUNCTION,
- * not a term frequency, and `?? 0` does not rescue it — a document that really
- * contains `constructor` or `toString` would score `NaN` and sort nowhere. The
- * lookup therefore checks ownership instead of truthiness.
- */
+/** One scored chunk, before its row is materialised for a snippet. */
+interface ScoredEntry {
+    chunkId: string
+    score: number
+    reasons: MatchField[]
+    exactIds: string[]
+}
+
+/** Everything the scoring loop needs (one object keeps the loop within 5 params). */
+interface RankContext {
+    reader: IndexReader
+    tokens: readonly string[]
+    body: ReadonlyMap<string, ReadonlyMap<string, number>>
+    frequency: ReadonlyMap<string, number>
+    exact: ReadonlyMap<string, ExactEntry>
+    boosts: KbFieldBoosts
+}
+
+/** Binary (locale-independent) string compare, for deterministic ordering. */
+function compareText(left: string, right: string): number {
+    if (left < right) return -1
+    if (left > right) return 1
+    return 0
+}
+
+/** Own-property lookup (a JSON-parsed map inherits `Object.prototype`). */
 function own<T>(record: Record<string, T> | undefined, key: string): T | undefined {
     if (record === undefined) return undefined
     return Object.hasOwn(record, key) ? record[key] : undefined
@@ -396,6 +176,188 @@ function countOf(list: readonly string[], token: string): number {
     let count = 0
     for (const entry of list) if (entry === token) count += 1
     return count
+}
+
+/** The query's tokens, de-duplicated, in reading order. */
+function uniqueTokens(tokens: readonly string[]): string[] {
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const token of tokens) {
+        if (seen.has(token)) continue
+        seen.add(token)
+        out.push(token)
+    }
+    return out
+}
+
+/** A chunk row, read once per query (the candidate passes share it). */
+function chunkOfCached(reader: IndexReader, cache: Map<string, KbChunk>, chunkId: string): KbChunk | undefined {
+    const cached = cache.get(chunkId)
+    if (cached !== undefined) return cached
+    const chunk = reader.chunkOf(chunkId)
+    if (chunk !== undefined) cache.set(chunkId, chunk)
+    return chunk
+}
+
+/**
+ * The chunks a query token can match by TITLE or SYMBOL.
+ *
+ * Body hits come from the postings; title/symbol hits do not, and dropping them
+ * would change the ranking (a keyword that only appears in a heading still
+ * scores). The maps are per-chunk facts a query reads whole; the scan is over
+ * their entries, not over the chunk text.
+ */
+function chunksWithToken(record: Record<string, string[]>, token: string): string[] {
+    const out: string[] = []
+    for (const [chunkId, list] of Object.entries(record)) if (list.includes(token)) out.push(chunkId)
+    return out
+}
+
+/**
+ * The exact-id bonus, computed once per chunk that literally contains a queried id.
+ *
+ * Mirrors the old full-walk rule exactly: the literal is searched in
+ * title + symbol names + body (boundary-checked), and a chunk whose LINE says
+ * something about the id gets the bonus a second time.
+ */
+function exactEntriesOf(reader: IndexReader, idTokens: readonly string[], cache: Map<string, KbChunk>): Map<string, ExactEntry> {
+    const entries = new Map<string, ExactEntry>()
+    for (const id of idTokens) {
+        for (const chunkId of reader.chunksContainingLiteral(id)) {
+            const chunk = chunkOfCached(reader, cache, chunkId)
+            if (chunk === undefined) continue
+            const haystack = `${chunk.title}\n${(chunk.symbols ?? []).map((symbol) => symbol.name).join('\n')}\n${chunk.text}`
+            if (!containsId(haystack, id)) continue
+            const entry = entries.get(chunkId) ?? { ids: [], bonus: 0 }
+            entry.ids.push(id)
+            if (chunk.text.split('\n').some((line) => definesId(line, id))) entry.bonus += EXACT_ID_BONUS
+            entries.set(chunkId, entry)
+        }
+    }
+    for (const entry of entries.values()) entry.bonus += EXACT_ID_BONUS * entry.ids.length
+    return entries
+}
+
+/** Every chunk id that can plausibly match: body, title, symbols, or a literal id. */
+function candidateIdsOf(
+    reader: IndexReader,
+    tokens: readonly string[],
+    body: ReadonlyMap<string, ReadonlyMap<string, number>>,
+    exact: ReadonlyMap<string, ExactEntry>,
+): string[] {
+    const ids = new Set<string>()
+    for (const bucket of body.values()) for (const chunkId of bucket.keys()) ids.add(chunkId)
+    for (const token of tokens) {
+        for (const chunkId of chunksWithToken(reader.titleTokens, token)) ids.add(chunkId)
+        for (const chunkId of chunksWithToken(reader.symbolTokens, token)) ids.add(chunkId)
+    }
+    for (const chunkId of exact.keys()) ids.add(chunkId)
+    return [...ids]
+}
+
+/** The filter closure, or `undefined` when the query has no filter at all. */
+function filterOf(input: SearchInput): ((chunk: KbChunk) => boolean) | undefined {
+    const kinds = input.kinds ?? []
+    const pathPrefix = input.pathPrefix ?? ''
+    const missionId = input.missionId ?? ''
+    if (kinds.length === 0 && pathPrefix === '' && missionId === '') return undefined
+    return (chunk) => {
+        if (kinds.length > 0 && !kinds.includes(chunk.kind)) return false
+        if (pathPrefix !== '' && !chunk.path.startsWith(pathPrefix)) return false
+        if (missionId !== '' && !chunkBelongsToMission(chunk, missionId, input.trailDir)) return false
+        return true
+    }
+}
+
+/** Score every candidate exactly as the full walk did. */
+function rankCandidates(ids: readonly string[], context: RankContext): ScoredEntry[] {
+    const totalChunks = context.reader.stats.chunkCount
+    const averageLength = context.reader.stats.averageLength > 0 ? context.reader.stats.averageLength : 1
+    const scored: ScoredEntry[] = []
+    for (const chunkId of ids) {
+        const title = own(context.reader.titleTokens, chunkId) ?? []
+        const symbols = own(context.reader.symbolTokens, chunkId) ?? []
+        const exact = context.exact.get(chunkId)
+        const titleHits: string[] = []
+        const symbolHits: string[] = []
+        const bodyHits: string[] = []
+        let score = exact?.bonus ?? 0
+        for (const token of context.tokens) {
+            const inTitle = countOf(title, token)
+            const inSymbols = countOf(symbols, token)
+            const inBody = context.body.get(token)?.get(chunkId) ?? 0
+            if (inTitle === 0 && inSymbols === 0 && inBody === 0) continue
+            if (inTitle > 0) titleHits.push(token)
+            if (inSymbols > 0) symbolHits.push(token)
+            if (inBody > 0) bodyHits.push(token)
+            const weighted = context.boosts.title * inTitle + context.boosts.symbols * inSymbols + context.boosts.body * inBody
+            const documentFrequency = context.frequency.get(token) ?? 0
+            const idf = Math.log(1 + (totalChunks - documentFrequency + 0.5) / (documentFrequency + 0.5))
+            const length = own(context.reader.lengths, chunkId) ?? 0
+            const normalisation = BM25_K1 * (1 - BM25_B + (BM25_B * length) / averageLength)
+            score += (idf * (weighted * (BM25_K1 + 1))) / (weighted + normalisation)
+        }
+        const reasons: MatchField[] = []
+        if (titleHits.length > 0) reasons.push({ field: 'title', tokens: titleHits })
+        if (symbolHits.length > 0) reasons.push({ field: 'symbols', tokens: symbolHits })
+        if (bodyHits.length > 0) reasons.push({ field: 'body', tokens: bodyHits })
+        if (reasons.length === 0 && exact === undefined) continue
+        scored.push({ chunkId, score, reasons, exactIds: exact?.ids ?? [] })
+    }
+    return scored
+}
+
+/**
+ * Rank the index for one query. Pure: the same input always yields the same output.
+ * @param input - the reader (or legacy in-memory index), the query and the filters.
+ * @returns the ranked outcome, with a per-field reason for every hit.
+ */
+export function searchIndex(input: SearchInput): SearchOutcome {
+    const tokens = uniqueTokens(tokenize(input.query, input.tokenizer))
+    const idTokens = idLikeTokens(input.query)
+    const limit = Math.max(1, Math.min(Math.floor(input.limit), input.maxLimit))
+    const limitClamped = Math.floor(input.limit) > input.maxLimit
+    const reader = input.reader ?? memoryReaderOf(input.chunks ?? [], input.postings)
+    const cache = new Map<string, KbChunk>()
+    const body = new Map<string, ReadonlyMap<string, number>>()
+    const frequency = new Map<string, number>()
+    for (const token of tokens) {
+        body.set(token, reader.postingsOf(token))
+        frequency.set(token, reader.documentFrequency(token))
+    }
+    const exact = exactEntriesOf(reader, idTokens, cache)
+    const accept = filterOf(input)
+    const eligible =
+        accept === undefined
+            ? candidateIdsOf(reader, tokens, body, exact)
+            : candidateIdsOf(reader, tokens, body, exact).filter((chunkId) => {
+                  const chunk = chunkOfCached(reader, cache, chunkId)
+                  return chunk !== undefined && accept(chunk)
+              })
+    const scored = rankCandidates(eligible, { reader, tokens, body, frequency, exact, boosts: input.boosts })
+    scored.sort((left, right) => right.score - left.score || compareText(left.chunkId, right.chunkId))
+    const hits: SearchHit[] = []
+    for (const entry of scored.slice(0, limit)) {
+        const chunk = chunkOfCached(reader, cache, entry.chunkId)
+        if (chunk === undefined) continue
+        hits.push({ chunk, score: entry.score, reasons: entry.reasons, exactIds: entry.exactIds, snippet: snippetOf(chunk, tokens, idTokens, input.tokenizer) })
+    }
+    return {
+        query: input.query,
+        tokens,
+        idTokens,
+        hits,
+        scored: scored.length,
+        candidates: scored.length,
+        totalChunks: reader.stats.chunkCount,
+        limit,
+        limitClamped,
+        filters: {
+            ...(input.kinds === undefined || input.kinds.length === 0 ? {} : { kinds: [...input.kinds] }),
+            ...(input.pathPrefix === undefined || input.pathPrefix === '' ? {} : { pathPrefix: input.pathPrefix }),
+            ...(input.missionId === undefined || input.missionId === '' ? {} : { missionId: input.missionId }),
+        },
+    }
 }
 
 /**

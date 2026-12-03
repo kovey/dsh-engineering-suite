@@ -243,11 +243,11 @@ export function renderIndexReport(input: IndexReportInput): string {
         result.changeKind === 'unchanged'
             ? '索引已是最新，未变（块列表与倒排索引的字节和现有产物一致；没有重写任何文件）'
             : result.changeKind === 'fingerprint'
-              ? '内容未变，仅刷新了指纹（chunks.jsonl 与 postings.json 字节未动、未重写；manifest.json 已记下新的指纹与 builtAt）'
+              ? '内容未变，仅刷新了指纹（chunks.jsonl 与 kb.db 字节未动、未重写；manifest.json 已记下新的指纹与 builtAt）'
               : result.changeKind === 'coverage'
                 ? result.artifactsWritten
                     ? '来源覆盖变了：本次请求的来源集合与 manifest 记录的不同——manifest 已按请求改写，块列表与倒排索引也一并重写（请求的范围不同，索引里的文档确实变了）'
-                    : '来源覆盖变了：本次请求的来源集合与 manifest 记录的不同——manifest 已按请求改写（chunks.jsonl 与 postings.json 的字节未动、未重写：这次请求没有多收或少收任何文档）'
+                    : '来源覆盖变了：本次请求的来源集合与 manifest 记录的不同——manifest 已按请求改写（chunks.jsonl 与 kb.db 的字节未动、未重写：这次请求没有多收或少收任何文档）'
                 : `索引已重建：${describeChange(result.changeKind)}`
     const lines: string[] = []
     lines.push(`知识库索引：${headline}`)
@@ -277,7 +277,7 @@ export function renderIndexReport(input: IndexReportInput): string {
                 '`kb_status` / `kb_search` 转述的也是它。',
         )
     }
-    lines.push(`索引目录：${displayPath(cwd, result.dir)}（manifest.json / chunks.jsonl / postings.json）`)
+    lines.push(`索引目录：${displayPath(cwd, result.dir)}（manifest.json / chunks.jsonl / kb.db）`)
     lines.push(`指纹：${fingerprintLine(result.fingerprint)}`)
     lines.push('来源覆盖：')
     lines.push(...sourceLines(result.manifest, config, indexedKindCounts(result.chunks)))
@@ -413,12 +413,12 @@ export function renderStatusReport(input: StatusReportInput): string {
         return lines.join('\n')
     }
     const manifest = loaded.manifest
-    // What is REALLY indexed (parsed out of chunks.jsonl) versus what the manifest
-    // claims: a disagreement must be visible, never resolved in favour of the claim.
-    const indexedKinds = indexedKindCounts(loaded.chunks)
+    // What is REALLY indexed (the chunk kinds the store reports) versus what the
+    // manifest claims: a disagreement must be visible, never resolved in its favour.
+    const indexedKinds = loaded.kindCounts ?? new Map<KbKind, number>()
     const unrecorded = unrecordedCoverage(manifest, config, indexedKinds)
-    lines.push(`索引目录：${ignored}（${humanBytes(loaded.totalBytes)}；manifest.json / chunks.jsonl / postings.json）`)
-    lines.push(`构建时间：${manifest.builtAt}；格式版本：${manifest.version}`)
+    lines.push(`索引目录：${ignored}（${humanBytes(loaded.totalBytes)}；manifest.json / chunks.jsonl / kb.db）`)
+    lines.push(`构建时间：${manifest.builtAt}；格式版本：${manifest.version}；存储：${loaded.format === 'current' ? 'kb.db（node:sqlite）' : loaded.format === 'old' ? '旧格式（缺 kb.db 或版本不匹配）：需重建——下一次 kb_search 会自动重建一次，或直接 kb_index' : 'kb.db 无法读取（损坏）：需 kb_index 重建'}`)
     lines.push(`指纹（构建时）：${fingerprintLine(manifest.fingerprint)}`)
     lines.push(...freshness.lines)
     lines.push(`当前指纹：${fingerprintLine(current)}`)

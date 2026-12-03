@@ -21,7 +21,7 @@
 |---|---|
 | `kb_index({ force?, only? })` | （重）建索引：按来源报告文档/块数、**每个被跳过文件的原因**、git 指纹，以及"变了没有"。**未改动时明说"索引已是最新，未变"并且不重写任何文件**；内容未变而工作区指纹变了（例如编辑了 `.gitignore` 这类没被索引的跟踪文件）时**只刷新 manifest 的指纹**，报告写"内容未变，仅刷新了指纹"——块列表与倒排索引的字节原样不动，`kb_search` / `kb_status` 的"陈旧"警告随之消失。**请求的来源覆盖和 manifest 记的不一样时**（`only` 局部构建、或改了来源的 `enabled`）报告写"**来源覆盖变了**"：manifest 按本次请求改写，块列表与倒排索引只在文档集合真的变了时才重写——所以 局部→完整（或完整→局部）**永远不会**被说成"未变"。`force: true` 才强制重写全部三个文件（那是"调用方要求重建"，与指纹刷新、覆盖改写是三件事）。未知来源 id 直接拒绝，不静默跳过、不写任何文件。 |
 | `kb_search({ query, limit?, kinds?, pathPrefix?, missionId? })` | 检索：返回排序后的命中（引用、摘要、分数、命中原因）。索引不存在时**拒绝**并点名 `kb_index`。索引相对当前 git 指纹**过期**时先**自动重建一次**（与 `mission_complete` 同一个 `reindex` 管线；同一工作区受 `freshness.cooldownMs` 冷却窗口约束），成功则首行写「索引已自动更新（N 块）」；重建失败则**照常返回旧索引的结果**，但首行必须写「索引过期且自动重建失败：<原因>；结果可能缺少最近改动」并 `logger.warn` —— 绝不静默。`limit` 受 `maxLimit` 硬上限约束，被截断时报告里说明。 |
-| `kb_status()` | 只读状态：manifest 摘要、产物大小、逐来源覆盖与跳过原因、与当前指纹的新鲜度、索引自己声明的不完整之处，以及"这个索引是什么/不是什么"的诚实声明。**来源覆盖按产物核对**：manifest 没记、但 `chunks.jsonl` 里确实有这个来源的块时，报告"manifest 与产物不一致（以产物为准）"并点名 `kb_index`，而不是照着 manifest 说"这个来源不在索引里"。 |
+| `kb_status()` | 只读状态：manifest 摘要、产物大小、逐来源覆盖与跳过原因、与当前指纹的新鲜度、索引自己声明的不完整之处，以及"这个索引是什么/不是什么"的诚实声明。**来源覆盖按产物核对**：manifest 没记、但 `kb.db` 里确实有这个来源的块时，报告"manifest 与产物不一致（以产物为准）"并点名 `kb_index`，而不是照着 manifest 说"这个来源不在索引里"；旧格式（没有 `kb.db`）会直接写"需重建"。 |
 
 报告全部是中文，以「下一步：…」结尾；每个拒绝都给出可执行的修法。
 
@@ -161,19 +161,31 @@ handler 的行为（每一条都有测试）：
 <布局根>/kb/      # .dsh/kb/，或迁移后的 .dsh/engineering-suite/kb/
   manifest.json    { version, builtAt, fingerprint, sources:[{id,kind,documents,chunks,skipped:[{path,reason}]}],
                      totals, staleness?: { reason } }
-  chunks.jsonl     每行一块：{ id, docId, kind, path, title, from, to, text, symbols? }
-  postings.json    { version, k1, b, chunksDigest, chunkCount, totalTokens, averageLength,
-                     lengths, documentFrequency, postings:{token:{chunkId:tf}}, titleTokens, symbolTokens }
+  chunks.jsonl     每行一块：{ id, docId, kind, path, title, from, to, text, symbols? }（人类可读副本）
+  kb.db            node:sqlite 单库（读路径，零新依赖）：
+                     chunks(id PK, doc_id, kind, path, title, from_line, to_line, text, length)
+                     postings(token, chunk_id, tf, PRIMARY KEY(token, chunk_id)) + INDEX postings(token)
+                     meta(key PK, value)   # version/chunkCount/averageLength/totals/lengths/titleTokens/
+                                           # symbolTokens/chunksDigest/postingsDigest + 每块的 symbol:<id>
 ```
 
 - **块 id 是内容寻址的**：`<docId>:<from>-<to>`（`docId = kind:path`，派生文档带 `#<mission>`/`#<version>`/`#<行号>` 区分）。
-  id、块文本、倒排索引里都**没有时间戳**，所以**未改动的仓库重建后 `chunks.jsonl` 字节完全相同**，
+  id、块文本、倒排索引里都**没有时间戳**，所以**未改动的仓库重建后 `chunks.jsonl` 与 `kb.db` 字节完全相同**，
   manifest 里只有 `builtAt` 会变 —— 这正是让"重建"可 diff 的前提。
 - **写入是原子的**（临时文件 + rename），并且 `manifest.json` **最后写**：崩在中间只会留下旧索引或没有索引，
-  而不是一份对不上倒排索引的块列表。`postings.json` 里存了它所依据的 `chunks.jsonl` 的 SHA-256，
-  两者不一致时 `kb_search` **拒绝作答**并让你重建。
-- **崩溃留下的半行不会毁掉重建**：`loadIndex` 容忍 `chunks.jsonl` 最后一行被截断，丢掉它并报告丢了几行；
-  重建整体替换三个文件，不跟旧索引做合并（合并会留下已删除文件的块）。
+  而不是一份对不上倒排索引的块列表。`kb.db` 在一个事务里写进 `kb.db.tmp`，关闭后再 `rename`；
+  `meta.chunksDigest` 记下它所依据的 `chunks.jsonl` 的 SHA-256，`meta.postingsDigest` 记下倒排索引内容的摘要
+  （这就是"块列表没变、倒排索引变了"这个 `changeKind: postings` 的判断依据）。
+- **不再写 56 MB 的 `postings.json`**：那是旧版本的整份倒排 JSON，每次查询都要 `readText` + `JSON.parse`
+  （实测 ~459 ms/次）。查询改为"每个词一次 `WHERE token = ?`"，只读命中 token 的 postings；重建时会把旧的
+  `postings.json` 删掉。`chunks.jsonl` 照旧写（可 diff、可 `grep`），但读取以 `kb.db` 为准。
+- **旧格式自动重建一次**：目录里只有旧的 `chunks.jsonl` + `postings.json`（没有 `kb.db`），或 `kb.db` 的
+  `meta.version` 不是本版本认识的 → `kb_search` 报告「索引为旧格式，需重建」并走与 `kb_index` 相同的路径
+  重建一次，然后正常作答；`kb_status` 只报告、不改盘。**损坏的 `kb.db` 不自动重建**：报告"无法读取（索引损坏）"、
+  拒绝作答并点名 `kb_index`。
+- **整体替换，不做合并**：重建把三个文件一起换（合并会留下已删除文件的块）。`loadIndex` 仍保留为
+  **deprecated 兼容层**（`scripts/kb.mjs` 在包外按旧形状调用它）：它打开同一个 `kb.db`，被访问时按需物化
+  `chunks` / `postings`——只有那条 CLI 入口付这份代价，插件自身的工具/命令/服务都走 `openIndex`。
 
 ## 分词与打分（以及它们的取舍）
 
@@ -193,7 +205,7 @@ handler 的行为（每一条都有测试）：
   `excluded-path` / `missing-file` / `unparsable` / `summary-cap` / `incomplete-row`）都进 manifest。跳过 ≠ 不存在：
   报告里两者绝不会长得一样。**没有符号提取器的语言不是"跳过"**：它的文本照样进索引，报告在来源说明里写
   「无符号提取器（文本索引）：ruby × 2、rust × 1…」（`skipped` 只留真正的跳过：二进制/超限/不可读/索引目录自身等）。
-  `kb_status` 的逐来源表**按磁盘上的 `chunks.jsonl` 核对** manifest 的声明：
+  `kb_status` 的逐来源表**按产物（`kb.db` 的块种类计数）核对** manifest 的声明：
   两边的说法不一致时（老版本留下的索引可能真是这样）以产物为准，并把"manifest 与产物不一致"说出来。
 - **索引自己知道的不完整**：`manifest.staleness.reason` 记录局部构建（`only`）、遍历达到 `maxFiles` 上限、
   来源自身读不到产物等情况，`kb_search` / `kb_status` 都会转述。局部构建的声明**不是永久的**：下一次请求完整覆盖时，
@@ -218,21 +230,22 @@ handler 的行为（每一条都有测试）：
   "工作区改动数从 0 变成 0"）；把产物**提交**进版本库的仓库（README 允许）也不会因为 `builtAt` 变动而自我失效。
   需要比对新旧的其他面（例如 CLI 入口 `scripts/kb.mjs`）也应调用同一个函数，而不是裸 `gitFingerprint`。
   这个排除只点名索引目录本身：`.dsh/` 下**别的**文件（如 `.dsh/plan.jsonl`）照旧算改动。
-- **变更判定与新鲜度判定必须一致**：`kb_index` 每次重建都比对下面这些事实（manifest 在不在、请求的来源覆盖、`chunks.jsonl` 字节、`postings.json` 字节、git 指纹、`force`），并据此给出 `changeKind`（报告里各有一句话）：
+- **变更判定与新鲜度判定必须一致**：`kb_index` 每次重建都比对下面这些事实（manifest 在不在、请求的来源覆盖、`chunks.jsonl` 字节、`kb.db` 的 `meta.version` 与 `meta.postingsDigest`、git 指纹、`force`），并据此给出 `changeKind`（报告里各有一句话）：
 
   | `changeKind` | 含义 | 写盘 |
   |---|---|---|
   | `created` | 首次构建（没有 manifest） | 三个文件全写 |
   | `coverage` | **请求的来源覆盖与 manifest 记录的不一致**（`only` 局部构建、或来源的 `enabled` 改了）；报告写"来源覆盖变了"并列出 记录→请求 的增删 | manifest 一定改写；块列表与倒排索引**只在文档集合真的变了时**跟着重写 |
   | `content` | 来源覆盖没变，重建结果与 `chunks.jsonl` 字节不同：被索引的内容变了 | 三个文件全写 |
-  | `postings` | 块列表字节相同、倒排索引字节不同（分词/打分配置变了） | 三个文件全写 |
+  | `postings` | 块列表字节相同、倒排索引内容不同（分词/打分配置变了，`meta.postingsDigest` 变了） | 三个文件全写 |
+  | `format` | 内容与覆盖都没变，但产物不是当前存储格式（旧的 `chunks.jsonl` + `postings.json`，或 `kb.db` 的 `meta.version` 不认识）：倒排索引必须写进 `kb.db` | 三个文件全写，并删除旧的 `postings.json` |
   | `forced` | `force: true`：调用方明确要求重写，内容其实没变 | 三个文件全写 |
   | `fingerprint` | 内容字节未变，但 manifest 里记的指纹已经对不上当前工作区（例如编辑了 `.gitignore` 这种**没被索引的跟踪文件**） | **只写 manifest** |
   | `unchanged` | 请求的覆盖相同、内容字节相同、指纹也一致 | 什么都不写（一个字节都不写） |
 
   多个事实同时成立时报**最强**的那个，顺序固定为（`ChangeKind` 的注释里也写着同一份顺序，测试按它断言）：
 
-  `created` > `coverage` > `content` > `postings` > `forced` > `fingerprint` > `unchanged`
+  `created` > `coverage` > `content` > `postings` > `format` > `forced` > `fingerprint` > `unchanged`
 
   两点容易误读，所以写清楚：**`coverage` 排在 `content` 前面**，因为"请求的范围和记录的范围不同"才是 manifest 记错的那件事，也是块列表为什么会变的解释——
   但它**不吞掉**内容事实：报告会同时说明块列表与倒排索引这次到底有没有被重写（`文档集合真的变了` vs `字节未动、未重写`）。

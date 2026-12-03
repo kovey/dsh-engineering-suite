@@ -9,6 +9,7 @@ import { apply, inject, name } from '../dist/index.js'
 import { defaultSources, indexDirOf as indexDirRelativeOf, resolveConfig, resolveEffectiveConfig } from '../dist/config.js'
 import {
     CHUNKS_FILE,
+    DB_FILE,
     MANIFEST_FILE,
     POSTINGS_FILE,
     buildIndex,
@@ -20,6 +21,7 @@ import {
     stalenessOf,
     type KbChunk,
 } from '../dist/index-store.js'
+import { openIndex } from '../dist/sqlite-reader.js'
 import { containsId, idLikeTokens, searchIndex, tokenize } from '../dist/search.js'
 import { headingOf } from '../dist/sources.js'
 
@@ -330,18 +332,18 @@ test('(regression) rebuilding an unchanged repository is byte-identical and only
     const config = configOf()
     const first = buildIndex({ cwd, layout, config, now: RECORDED_AT, force: true })
     const chunksFirst = fs.readFileSync(first.files.chunks)
-    const postingsFirst = fs.readFileSync(first.files.postings)
+    const dbFirst = fs.readFileSync(first.files.db)
     const manifestFirst = JSON.parse(fs.readFileSync(first.files.manifest, 'utf8')) as Record<string, unknown>
     assert.equal(first.changeKind, 'created')
     assert.ok(chunksFirst.length > 0, 'the fixture must produce chunks')
 
     const second = buildIndex({ cwd, layout, config, now: RECORDED_AT + 60_000, force: true })
     const chunksSecond = fs.readFileSync(second.files.chunks)
-    const postingsSecond = fs.readFileSync(second.files.postings)
+    const dbSecond = fs.readFileSync(second.files.db)
     const manifestSecond = JSON.parse(fs.readFileSync(second.files.manifest, 'utf8')) as Record<string, unknown>
     assert.equal(second.changeKind, 'forced')
     assert.ok(chunksFirst.equals(chunksSecond), 'chunks.jsonl must be byte-identical across builds')
-    assert.ok(postingsFirst.equals(postingsSecond), 'postings.json must be byte-identical across builds')
+    assert.ok(dbFirst.equals(dbSecond), 'kb.db must be byte-identical across builds')
     assert.notEqual(manifestFirst['builtAt'], manifestSecond['builtAt'])
     const withoutClock = (value: Record<string, unknown>): Record<string, unknown> => ({ ...value, builtAt: 'x' })
     assert.deepEqual(withoutClock(manifestSecond), withoutClock(manifestFirst), 'builtAt must be the only manifest difference')
@@ -563,7 +565,7 @@ test('every skipped file is reported with its reason (binary, oversized, unreada
     assert.match(report, /跳过 \d+ 项/)
 })
 
-test('(regression) a torn chunks.jsonl drops rows, reports the count and still answers', async () => {
+test('(regression) a torn chunks.jsonl (the human-readable copy) cannot change an answer', async () => {
     const { cwd } = fixture('kb-torn-')
     const fake = host(cwd)
     assert.equal((await call(fake, 'kb_index')).isError, false)
@@ -571,28 +573,31 @@ test('(regression) a torn chunks.jsonl drops rows, reports the count and still a
     const complete = fs.readFileSync(chunksFile, 'utf8').trimEnd().split('\n')
     fs.writeFileSync(chunksFile, `${complete.slice(0, -1).join('\n')}\n${(complete[complete.length - 1] as string).slice(0, 40)}`)
 
-    const loaded = loadIndex(path.dirname(chunksFile))
-    assert.equal(loaded.droppedChunks, 1)
-    assert.equal(loaded.chunks.length, complete.length - 1)
+    // The READ path is kb.db: a half-written human-readable copy is not an
+    // answer path any more, so it neither drops a block nor opens a warning.
+    const loaded = openIndex(path.dirname(chunksFile))
+    assert.equal(loaded.format, 'current')
+    assert.equal(loaded.reader?.stats.chunkCount, complete.length)
+    loaded.reader?.close()
     const report = await text(fake, 'kb_search', { query: 'health' })
-    assert.match(report, /有 1 行无法解析/)
-    assert.match(report, /kb_index 重建/)
+    assert.doesNotMatch(report, /无法解析/)
+
+    // The next build repairs the copy (it is still written, one row per chunk).
+    assert.equal((await call(fake, 'kb_index')).isError, false)
+    assert.equal(fs.readFileSync(chunksFile, 'utf8').trimEnd().split('\n').length, complete.length)
 })
 
-test('a postings file that does not match its chunk list is refused, not answered around', async () => {
-    const { cwd } = fixture('kb-mismatch-')
+test('a kb.db that cannot be read is refused, not answered around', async () => {
+    const { cwd } = fixture('kb-corrupt-')
     const fake = host(cwd)
     assert.equal((await call(fake, 'kb_index')).isError, false)
-    const dir = path.join(cwd, '.dsh', 'kb')
-    fs.appendFileSync(
-        path.join(dir, CHUNKS_FILE),
-        `${JSON.stringify({ ...chunkOf('docs:docs/extra.md:1-1', 'docs', 'docs/extra.md', 'x', '附带的一行'), docId: 'docs:docs/extra.md' })}\n`,
-    )
-    const loaded = loadIndex(dir)
+    const dbFile = path.join(cwd, '.dsh', 'kb', DB_FILE)
+    fs.writeFileSync(dbFile, 'this is not a database\n')
+    const loaded = openIndex(path.dirname(dbFile))
+    assert.equal(loaded.format, 'corrupt')
     assert.equal(loaded.problems.length, 1)
-    assert.match(loaded.problems[0]?.message ?? '', /不一致/)
-    assert.equal(loaded.problems[0]?.fatal, true, 'an unexplained mismatch must be fatal')
-    assert.equal(loaded.droppedChunks, 0)
+    assert.match(loaded.problems[0]?.message ?? '', /损坏/)
+    assert.equal(loaded.problems[0]?.fatal, true, 'an unreadable database must be fatal')
     const refused = await call(fake, 'kb_search', { query: 'health' })
     assert.equal(refused.isError, true)
     assert.match(runText(refused), /kb_index/)
@@ -968,7 +973,7 @@ test('the index fingerprint excludes exactly the index directory, not its parent
 
     // the artifact's three files are untracked (and not ignored) — still not a change
     fs.mkdirSync(dir, { recursive: true })
-    for (const file of [MANIFEST_FILE, CHUNKS_FILE, POSTINGS_FILE]) fs.writeFileSync(path.join(dir, file), '{}\n')
+    for (const file of [MANIFEST_FILE, CHUNKS_FILE, DB_FILE]) fs.writeFileSync(path.join(dir, file), '{}\n')
     assert.equal(indexFingerprint(cwd, dir).changedFiles, 0)
     assert.equal(indexFingerprint(cwd, dir).dirty, false)
 
@@ -1161,7 +1166,7 @@ test('(regression) a moved fingerprint with unchanged content refreshes the mani
     const first = buildIndex({ cwd, layout, config, now: RECORDED_AT })
     assert.equal(first.changeKind, 'created')
     const chunksFirst = fs.readFileSync(first.files.chunks)
-    const postingsFirst = fs.readFileSync(first.files.postings)
+    const dbFirst = fs.readFileSync(first.files.db)
 
     // `.gitignore` is tracked and no source covers it: editing it moves the
     // workspace's diff digest while every indexed byte stays the same.
@@ -1174,7 +1179,7 @@ test('(regression) a moved fingerprint with unchanged content refreshes the mani
     // The byte-identity guarantee survives: the two content artifacts are not
     // even rewritten, let alone changed.
     assert.ok(chunksFirst.equals(fs.readFileSync(second.files.chunks)), 'chunks.jsonl must keep its bytes')
-    assert.ok(postingsFirst.equals(fs.readFileSync(second.files.postings)), 'postings.json must keep its bytes')
+    assert.ok(dbFirst.equals(fs.readFileSync(second.files.db)), 'kb.db must keep its bytes')
 
     const manifest = manifestOf(second.files.manifest)
     assert.equal(manifest['builtAt'], new Date(RECORDED_AT + 60_000).toISOString(), 'the manifest must be stamped with the injected clock')
@@ -1185,7 +1190,7 @@ test('(regression) a moved fingerprint with unchanged content refreshes the mani
     assert.equal(stalenessOf(second.fingerprint, indexFingerprint(cwd, first.dir)).stale, false)
     const loaded = loadIndex(second.dir)
     assert.equal(loaded.manifest?.fingerprint.diffDigest, second.fingerprint.diffDigest)
-    assert.equal(loaded.problems.length, 0, 'a refreshed manifest must still pair with the untouched chunks/postings')
+    assert.equal(loaded.problems.length, 0, 'a refreshed manifest must still pair with the untouched kb.db')
 })
 
 test('(regression) kb_index clears the staleness warning it used to leave behind, and names the refresh', async () => {
@@ -1203,14 +1208,14 @@ test('(regression) kb_index clears the staleness warning it used to leave behind
     const refreshed = await text(fake, 'kb_index')
     assert.match(
         refreshed,
-        /^知识库索引：内容未变，仅刷新了指纹（chunks\.jsonl 与 postings\.json 字节未动、未重写；manifest\.json 已记下新的指纹与 builtAt）$/m,
+        /^知识库索引：内容未变，仅刷新了指纹（chunks\.jsonl 与 kb\.db 字节未动、未重写；manifest\.json 已记下新的指纹与 builtAt）$/m,
     )
     assert.match(refreshed, /不会再报“索引陈旧”/)
     assert.doesNotMatch(refreshed, /索引已是最新，未变/, 'a refresh is not "unchanged"')
     assert.doesNotMatch(refreshed, /索引已重建/, 'a manifest-only refresh is not a rebuild')
     const after = snapshot(path.join(cwd, '.dsh', 'kb'))
     assert.equal(after[CHUNKS_FILE], before[CHUNKS_FILE], 'chunks.jsonl must not be touched')
-    assert.equal(after[POSTINGS_FILE], before[POSTINGS_FILE], 'postings.json must not be touched')
+    assert.equal(after[DB_FILE], before[DB_FILE], 'kb.db must not be touched')
     assert.notEqual(after[MANIFEST_FILE], before[MANIFEST_FILE], 'manifest.json must be rewritten')
 
     // Every surface that judged the index stale now agrees with the build.
@@ -1229,7 +1234,7 @@ test('an unchanged repository is reported as unchanged and writes nothing at all
     assert.equal(first.changeKind, 'created')
     const builtAtFirst = manifestOf(first.files.manifest)['builtAt']
     const chunksFirst = fs.readFileSync(first.files.chunks)
-    const postingsFirst = fs.readFileSync(first.files.postings)
+    const dbFirst = fs.readFileSync(first.files.db)
     const before = snapshot(path.join(cwd, '.dsh', 'kb'))
 
     const second = buildIndex({ cwd, layout, config, now: RECORDED_AT + 60_000 })
@@ -1241,7 +1246,7 @@ test('an unchanged repository is reported as unchanged and writes nothing at all
     assert.equal(manifestOf(second.files.manifest)['builtAt'], builtAtFirst)
     // the determinism guard, on plain (not forced) builds
     assert.ok(chunksFirst.equals(fs.readFileSync(second.files.chunks)), 'two plain builds must leave chunks.jsonl byte-identical')
-    assert.ok(postingsFirst.equals(fs.readFileSync(second.files.postings)), 'two plain builds must leave postings.json byte-identical')
+    assert.ok(dbFirst.equals(fs.readFileSync(second.files.db)), 'two plain builds must leave kb.db byte-identical')
 })
 
 test('force keeps its own meaning and never becomes a fingerprint refresh', () => {
@@ -1350,7 +1355,7 @@ test('(regression) a coverage change with byte-identical content still writes th
     assert.equal(partial.changeKind, 'created')
     assert.deepEqual(sourceIdsOf(partial.files.manifest), ['docs'])
     const chunksAfterPartial = fs.readFileSync(partial.files.chunks)
-    const postingsAfterPartial = fs.readFileSync(partial.files.postings)
+    const dbAfterPartial = fs.readFileSync(partial.files.db)
 
     // partial → full: pre-fix this said "索引已是最新，未变" and the manifest kept
     // claiming partial coverage forever.
@@ -1361,7 +1366,7 @@ test('(regression) a coverage change with byte-identical content still writes th
     assert.deepEqual(sourceIdsOf(full.files.manifest), ['spec', 'adr', 'trail', 'plan', 'docs', 'code'])
     assert.equal(manifestOf(full.files.manifest)['staleness'], undefined)
     assert.ok(chunksAfterPartial.equals(fs.readFileSync(full.files.chunks)), 'chunks.jsonl must keep its bytes')
-    assert.ok(postingsAfterPartial.equals(fs.readFileSync(full.files.postings)), 'postings.json must keep its bytes')
+    assert.ok(dbAfterPartial.equals(fs.readFileSync(full.files.db)), 'kb.db must keep its bytes')
     assert.equal(stalenessOf(full.fingerprint, indexFingerprint(cwd, full.dir)).stale, false)
 
     // full → partial: the same judgement the other way round — the narrower
