@@ -1,4 +1,4 @@
-## [未发布]
+## [0.9.2] — 2026-12-03
 
 ### 修复 · 打回理由是人的：卡片 > 追问 > 送审说明，且标明来源（`dsh-spec-gate`）
 
@@ -43,6 +43,19 @@ packlist **退回读 `.gitignore`**，而 `.gitignore` 里有 `dist/`，16 个�
   "packlist 缺省退回 `.gitignore`"的机制、验证命令与维护约束（"git 要忽略、安装也要排除"的规则两个文件都要写）。
 - **回归（AC-004）**：`bash scripts/verify.sh --quiet` 与 `bash scripts/standards-check.sh --quiet` 全绿；
   `.npmignore` 对仓库自身的构建与测试是惰性的——`scripts/`、`packages/*/src/`、`test/` 里没有任何代码读它。
+
+### 诊断 · 为什么只有这个插件升不上去：更新命令的目标写成了**仓库路径**，不是依赖名
+
+- **根因（`docs/PLUGIN-UPDATE-DIAGNOSIS.md`，新增 483 行）**：解算层没有问题，是升级命令传错了目标——真实 profile 的
+  `.plugin-manager` 日志里，本项目相关的 5 条记录逐字相同：`pnpm update kovey/dsh-engineering-suite`（**仓库路径**而不是
+  依赖名）；pnpm 对"匹配不到任何已声明依赖"的目标什么都不做（pnpm 12 下退出码 **0**、`Done in 10.5s`、lockfile 一字
+  不改），同一份副本只把参数换成依赖名 `dsh-engineering-suite` 就解到 `03f295b`（v0.9.1）。
+- **诊断方法与边界**：真实 profile 只读（诊断前后三个文件的 sha256 一致），复现与 A/B 解算都在 `.tmp/` 副本里做；
+  §4 逐项排除其他解释，§6 说明"命令修好之后"还有第二道坎（安装期构建，由同段的 `.npmignore` 修复承载），
+  §8 给出五条修复方向（首选"用依赖名，不要用仓库路径"，零改动）。
+- **使用者影响**：① 升级后 `dsh plugin update` 会一次装出 dist（16 个包），不再需要手工跑 `prepare`；② 打回时若插件
+  追问"要改什么"，直接在输入框回答即可，打回理由会带来源记录（`noteSource`）；③ `.npmignore` 与 `.gitignore` 要同步
+  维护——"git 要忽略、安装也要排除"的规则两个文件都要写。
 
 ## [0.9.1] — 2026-11-26
 
