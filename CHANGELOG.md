@@ -1,3 +1,28 @@
+## [未发布]
+
+### 修复 · TUI 打回不再二次追问：nvim-tui 的单浮窗槽会让提问浮窗一闪而过（`dsh-spec-gate`）
+
+真实故障（2026-12-03，本机 nvim-tui）：`spec_approve` 被驳回后插件立刻用 `userQuestions.ask` 追问"要改什么"，
+而 nvim-tui 的审阅浮窗与提问浮窗**共用同一个 float 槽**（`popup_core.lua` 的 `S.float`：`open_float` 会顶掉
+当前浮窗，审批侧收尾的 `approval_close_silent` 又会关掉刚开的提问浮窗）→ 提问浮窗一闪而过，`ask` 永远等不到
+回答，整个 turn 挂住、用户输入全部排队，只能 C-c。
+
+- **TUI 不再二次提问（AC-001 / AC-002）**：`ctx.get('nvim-tui')` 可用时 `handleRejection` 不再调用
+  `askWhatToChange`（`userQuestions.ask` 调用次数 0），打回立即完成；理由只取卡片选项（`noteSource=card`），
+  没有就**记录为空**（不写 note、不写 `noteSource`，也不回退送审说明——模型自己的"可以批了"不是人的理由）；
+  返回文案增加一行「如需说明要改什么，直接发一条消息即可（打回已生效，不会再弹提问）」，用户随后那条普通消息
+  就是补充说明。判定落在 `refusalForDecision`（读一次 `deps.nvimTui()`，作为 `tuiHost` 传给 `handleRejection`），
+  理由取值收在 `rejection-note.ts` 的新 `cardRejectionNote`。
+- **非 TUI 不变（AC-003）**：IM / desktop / web 的 `userQuestions` 追问、`asked` 来源、`cancelled` 与
+  `submitter` 回退全部保持原样；追问**没有超时**（用户明确否决："忙的时候会误伤"）。
+- **卡片「其它」文案（AC-002）**：选「其它」仍预填 `打回原因：`，标签改为「其它（打回后直接在对话里发消息
+  说明）」——打回立即生效，随后的普通消息就是理由，不再暗示会弹第二个提问（`review.ts`）。
+- **回归（AC-004）**：新增 TC-4201..TC-4205（nvim-tui + 卡片理由 → `ask` 0 次 / nvim-tui + 「其它」→ 立即返回、
+  无 note 无 `noteSource`、文案含提示 / nvim-tui + 送审说明 → 记录仍为空、不回退 `submitter` / 非 TUI → 照旧
+  追问并记 `asked` / 非 TUI + 无通道 → 回退 `submitter`）；既有 TC-3901 的断言说明按新语义改写（"0 次追问"的
+  原因是宿主是 nvim-tui，而不是"卡片有 note 才不问"），其余追问相关用例（TC-3902..TC-3905 均为非 TUI 通道）
+  逐条核对后无需改动。`bash scripts/verify.sh --quiet` 与 `bash scripts/standards-check.sh --quiet` 全绿。
+
 ## [0.9.2] — 2026-12-03
 
 ### 修复 · 打回理由是人的：卡片 > 追问 > 送审说明，且标明来源（`dsh-spec-gate`）

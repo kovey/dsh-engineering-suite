@@ -97,7 +97,7 @@ export const REJECTION_REASONS: readonly string[] = [
     '方案本身要换',
 ]
 
-/** Marker value for "I will explain in chat". */
+/** Marker value for "the rejection lands now; I will explain in chat". */
 export const REJECT_OTHER = 'reject:other'
 
 /**
@@ -368,8 +368,11 @@ async function handleReviewAction(
 /**
  * Second step of a rejection: why, in one more popup.
  *
- * The canned answers cover the usual review findings; "其它" hands the reason
- * back to the chat (the input box is prefilled so the human can just type).
+ * The canned answers cover the usual review findings. "其它" ends the popups:
+ * the rejection is recorded at once, the input box is prefilled, and the human's
+ * NEXT chat message is the explanation — there is no second question afterwards
+ * (an nvim-tui host has ONE float slot, so a follow-up float would be closed by
+ * the review card's own cleanup and would wait forever).
  * @returns the note, or `undefined` when the human preferred to explain in chat.
  */
 async function askRejectionReason(api: NvimTuiLike, options: TuiReviewOptions): Promise<RejectionAnswer> {
@@ -377,7 +380,7 @@ async function askRejectionReason(api: NvimTuiLike, options: TuiReviewOptions): 
     if (picker === undefined) return { kind: 'reason' }
     const items = [
         ...REJECTION_REASONS.map((reason) => ({ label: reason, value: `reject:${reason}` })),
-        { label: '其它（我直接在对话里说明）', value: REJECT_OTHER },
+        { label: '其它（打回后直接在对话里发消息说明）', value: REJECT_OTHER },
         // The picker's own Esc/q cancels too — both mean "back to the menu",
         // never "reject without a reason".
         { label: '↩︎ 返回评审菜单（先不打回，Esc）', value: BACK_VALUE },
@@ -385,8 +388,9 @@ async function askRejectionReason(api: NvimTuiLike, options: TuiReviewOptions): 
     const chosen = await picker({ title: '打回原因（要改什么）', items })
     if (chosen === null || chosen === undefined || chosen === BACK_VALUE) return { kind: 'back' }
     if (chosen === REJECT_OTHER) {
-        // Prefill the input box so typing the details is one step away; the
-        // model reads them as a normal message.
+        // Prefill the input box so typing the details is one step away: the
+        // rejection has already landed, and the model reads the next ordinary
+        // message as the reason. Nothing here opens a follow-up question.
         try {
             api.insertInput?.('打回原因：')
         } catch {

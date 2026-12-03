@@ -109,6 +109,7 @@ import {
 import { adrIndexPath, listAdr, recordAdr, renderAdrList } from './adr.js'
 import {
     approvalNoteSuffix,
+    cardRejectionNote,
     renderRejectionNote,
     resolveRejectionNote,
     type ApprovalWithNoteSource,
@@ -554,7 +555,8 @@ function renderChangeLine(change: SpecChange): string {
  * different next steps, and merging them is what made a real failure hard to
  * diagnose.
  * @param input - the seams, the mission, and the refusal to explain.
- * @returns the rejection report (the human is asked what to change).
+ * @returns the rejection report (the human is asked what to change, except on an
+ *   nvim-tui host — see {@link handleRejection}).
  * @throws for every refusal that is not a human rejection.
  */
 async function refusalForDecision(input: {
@@ -578,7 +580,10 @@ async function refusalForDecision(input: {
                 ].join('\n'),
             )
         }
-        return await handleRejection(deps, exec, mission, decision.outcome, {
+        return await handleRejection(deps, exec, {
+            mission,
+            outcome: decision.outcome,
+            tuiHost: deps.nvimTui() !== undefined,
             ...(decision.note === undefined ? {} : { cardNote: decision.note }),
             ...(submitNote === undefined ? {} : { submitNote }),
         })
@@ -1876,27 +1881,47 @@ export function registerTools(
  * review card (`cardNote`), the follow-up question, and — only as a labelled
  * fallback — the note the agent passed to `spec_approve` (`submitNote`). The
  * submitter's note must not skip the question; see `rejection-note.ts`.
- * @param notes - the card's note and the agent's submission note, kept apart.
+ *
+ * An nvim-tui host is the ONE exception (2026-12-03): its review card and a
+ * question float share a single float slot (`popup_core.lua`'s `S.float`), so
+ * the approval path's cleanup closes the question float and `ask` waits
+ * forever — the whole turn hangs and the user's input queues behind it. On that
+ * host the question is NOT asked at all: the card's note is the reason, and no
+ * card note means no reason (the submitter's note never stands in for one).
+ * IM / desktop / web keep asking exactly as before, and nothing gets a timeout.
+ * @param input - the mission, the verdict, the two candidate notes, and whether
+ *   the host is the TUI whose single float slot forbids a second question.
  * @returns the report (the rejection is already recorded, whatever it says).
  */
 async function handleRejection(
     deps: ToolDeps,
     exec: unknown,
-    mission: MissionRecord,
-    outcome: string,
-    notes: { cardNote?: string; submitNote?: string },
+    input: {
+        mission: MissionRecord
+        outcome: string
+        /** What the human typed into the review card (`decision.note`). */
+        cardNote?: string
+        /** The agent's `spec_approve` note: a labelled fallback, never the human's reason. */
+        submitNote?: string
+        /** `ctx.get('nvim-tui')` is available: one float slot, so never ask again. */
+        tuiHost: boolean
+    },
 ): Promise<string> {
+    const { mission, outcome, tuiHost } = input
     const store = deps.stores.for(mission.cwd)
     const round = store.nextApprovalRound(mission.id)
     const context = exec as { agent?: AgentLike; signal?: AbortSignal }
-    // Priority card → asked → submitter. Only a card note skips the question:
-    // a submission note exists on almost every round, and letting it stand in
-    // for an answer is how the human was never asked (2026-12-02).
-    const note: RejectionNote | undefined = await resolveRejectionNote({
-        ...(notes.cardNote === undefined ? {} : { cardNote: notes.cardNote }),
-        ...(notes.submitNote === undefined ? {} : { submitNote: notes.submitNote }),
-        ask: () => askWhatToChange(deps, context, mission),
-    })
+    // On an nvim-tui host the question would be closed by the review card's own
+    // cleanup and `ask` would wait forever, so it is never asked there: the
+    // card's note is the reason, and no card note means NO reason (the agent's
+    // own submission note is not the human's opinion).
+    const note: RejectionNote | undefined = tuiHost
+        ? cardRejectionNote(input.cardNote)
+        : await resolveRejectionNote({
+              ...(input.cardNote === undefined ? {} : { cardNote: input.cardNote }),
+              ...(input.submitNote === undefined ? {} : { submitNote: input.submitNote }),
+              ask: () => askWhatToChange(deps, context, mission),
+          })
     const decision: ApprovalWithNoteSource = {
         state: 'rejected',
         round,
@@ -1905,25 +1930,32 @@ async function handleRejection(
         ...(note === undefined ? {} : { note: note.text, noteSource: note.source }),
     }
     const recorded = store.recordApproval(mission.id, decision)
-    const problems = deps.configFor(mission.cwd).problems ?? []
-    void problems
     return [
         outcome === 'cancelled'
             ? `⏸️ 第 ${round} 次送审被取消（没有人给出决定）：mission ${mission.id} 仍未审批，写操作保持关闭。`
             : `🛑 第 ${round} 次送审被人工打回：mission ${mission.id} 回到未审批状态（旧审批已作废）。`,
+        ...(tuiHost && note === undefined && outcome !== 'cancelled'
+            ? ['', '如需说明要改什么，直接发一条消息即可（打回已生效，不会再弹提问）。']
+            : []),
         ...(note === undefined ? [] : ['', renderRejectionNote(note)]),
         '',
         '下一步（必须走完才能再写代码）：',
         '1. 按人工意见修改规格——重新调用 `spec_create`（带上修订后的验收标准/边界/负面约束/测试设计），旧审批与旧测试设计评审都会失效；',
         '2. 调用 `test_design_review` 让测试设计重新通过；',
         '3. 再调用 `spec_approve` 送审（第 ' + String(round + 1) + ' 次）。',
-        '如果人工意见不清楚，先用一问一答的方式问清楚要点，不要猜测后直接重写。',
+        tuiHost
+            ? '如果还需要确认，直接在对话里问（普通消息，不会再弹提问），不要猜测后直接重写。'
+            : '如果人工意见不清楚，先用一问一答的方式问清楚要点，不要猜测后直接重写。',
         ...(recorded === undefined ? [`（注意：mission ${mission.id} 的记录未找到）`] : []),
     ].join('\n')
 }
 
 /**
  * Ask the human what made them reject, through the host's question channel.
+ *
+ * NEVER called on an nvim-tui host: its review card and this question share one
+ * float slot, so the question is closed by the card's own cleanup and `ask`
+ * waits forever (see {@link handleRejection}).
  * @returns their note, or `undefined` when there is no channel / they skipped.
  */
 async function askWhatToChange(

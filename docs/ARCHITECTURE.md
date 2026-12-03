@@ -2613,9 +2613,9 @@ mission 记录损坏时 fail closed（零子会话）；`split.enabled: "true"` 
 当普通消息排队），记录里留下的是模型自己的"可以批了"，人的理由却丢了（2026-12-02 的一次真实打回）。
 
 规则与落点：优先级与来源标记收在一个小模块 `packages/dsh-spec-gate/src/rejection-note.ts`
-（`resolveRejectionNote` / `renderRejectionNote` / `approvalNoteSuffix`），`tools.ts` 的 `handleRejection`
-只消费它。`refusalForDecision` 现在分别传 `decision.note`（卡片）与 `spec_approve` 的 note（送审说明），
-不再把它们合并成一个值。
+（`resolveRejectionNote` / `cardRejectionNote` / `renderRejectionNote` / `approvalNoteSuffix`），`tools.ts` 的
+`handleRejection` 只消费它。`refusalForDecision` 现在分别传 `decision.note`（卡片）与 `spec_approve` 的 note
+（送审说明），不再把它们合并成一个值；`cardRejectionNote` 是"这个宿主问不了"时用的那条：卡片理由或什么都没有。
 
 | 情形 | 记录 note | `noteSource` | 是否追问 | 文案 |
 |------|-----------|--------------|----------|------|
@@ -2624,10 +2624,40 @@ mission 记录损坏时 fail closed（零子会话）；`split.enabled: "true"` 
 | 追问空/抛错/无通道，送审带 note | 送审说明 | `submitter` | 是（问了但没有答案） | `送审说明：…（来源：送审时的说明，不是人工意见）` |
 | 三者都没有 | 不写 | 不写 | 是 | 不打印理由行 |
 
+#### nvim-tui 宿主：打回后**不再追问**（2026-12-03 真机故障）
+
+上面那张表说的是有独立提问面的宿主（IM / desktop / web）。nvim-tui 不一样：它的**审阅浮窗与
+`userQuestions` 的提问浮窗共用同一个 float 槽**——`popup_core.lua` 只有一个 `S.float`，`open_float`
+会顶掉当前浮窗，而审批侧收尾的 `approval_close_silent` 又会关掉刚打开的那个提问浮窗。于是在这台
+TUI 上，打回之后的追问浮窗一闪而过，`ask` 永远等不到回答：整个 turn 挂住，用户输入全部排队，只能 C-c。
+这不是"提问通道坏了"，是**第二个阻塞浮窗在这个宿主上根本无处安放**。
+
+判定落点：`tools.ts` 的 `refusalForDecision` 在调 `handleRejection` 之前读一次 `deps.nvimTui()`
+（`ctx.get('nvim-tui')`），把结果作为 `tuiHost` 传下去；`handleRejection` 在这条路径上**根本不调用
+`askWhatToChange`**（`userQuestions.ask` 的调用次数是 0，不是"很快失败"）。理由只取 `decision.note`，
+没有就记录为空——**也不回退送审说明**：模型自己写的"可以批了"不是人的意见，这条路径宁可没有理由。
+
+| nvim-tui 宿主 | 记录 note | `noteSource` | `ask` 次数 | 文案 |
+|---------------|-----------|--------------|-----------|------|
+| 卡片里选了理由 | 卡片选项 | `card` | **0** | `人工意见：…（来源：审批卡片输入）` |
+| 卡片选「其它」/没有理由 | **不写**（不含送审说明） | **不写** | **0** | 增加一行「如需说明要改什么，直接发一条消息即可（打回已生效，不会再弹提问）。」 |
+| 送审带 note 但卡片没有理由 | **不写**（不回退 `submitter`） | **不写** | **0** | 同上 |
+
+三条与它绑定的边界：
+
+- **不给追问加超时**（用户明确否决）：超时会在人忙的时候把"还没回答"变成"没有理由"，甚至变成一个新
+  的失败面；这条路径的修法是"不问"，不是"问得短一点"。
+- **只影响有 nvim-tui 扩展面的宿主**：IM / desktop / web 的 `userQuestions` 追问、`asked` 来源、
+  `cancelled` 与 `submitter` 回退逐字不变（TC-4203 / TC-4204 钉住）。
+- **补充说明走普通消息**：卡片选「其它」仍然把输入框预填 `打回原因：`（`review.ts` 的
+  `askRejectionReason`），但标签改为「其它（打回后直接在对话里发消息说明）」——打回**立即生效**，
+  随后那条普通消息就是理由，不再暗示会弹第二个提问。
+
 三条不变量：
 
 - **只有卡片 note 能短路追问**：送审说明不是回答。追问的任何失败（通道不存在、空选择、显式抛错）都按
-  "没有回答"处理，并**绝不能让打回本身失败**——打回是人的决定，追问只是补充信息。
+  "没有回答"处理，并**绝不能让打回本身失败**——打回是人的决定，追问只是补充信息。nvim-tui 宿主上
+  干脆不问（见上一节），这也是"打回不依赖追问"的极端情形。
 - **理由与来源同时写、同源渲染**：`recordApproval` 把 `noteSource` 写在同一条 approval 记录里；
   `spec_approve` 的返回文案与 `spec_status` 的 `审批记录` 行都走 `renderRejectionNote()`，不会出现"工具说一套、
   状态说另一套"。有 note 但没有来源的旧记录照旧渲染 `；人工意见：…`，不替它猜来源（未记录 ≠ 人工输入）。
@@ -2638,7 +2668,10 @@ mission 记录损坏时 fail closed（零子会话）；`split.enabled: "true"` 
 （本刀的规格文件边界只有 `packages/dsh-spec-gate/**`），它随同一条 JSON 记录落盘，旧读者忽略未知字段，
 新读者在缺失或取值未知时视为"来源未记录"——一个坏值不会被渲染成一个已知来源。测试面：
 `packages/dsh-spec-gate/test/spec-gate.test.ts` 的 TC-3901..TC-3905（卡片优先且不追问 / 追问回答优先于
-送审说明 / 空回答、抛错、无通道三种回退 / 三者皆无 / 抛错不阻断打回）。
+送审说明 / 空回答、抛错、无通道三种回退 / 三者皆无 / 抛错不阻断打回）与 TC-4201..TC-4205
+（nvim-tui 宿主：卡片理由且 `ask` 0 次 / 「其它」立即返回、无 note 无 `noteSource`、文案含非阻塞补充方式 /
+该宿主上没有 `userQuestions` 时记录仍为空、不回退送审说明 / 非 TUI 通道仍追问并记 `asked` /
+非 TUI 且无通道时回退 `submitter`）。
 
 ## 6. 为什么这样切分
 

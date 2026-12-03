@@ -774,6 +774,10 @@ test('a rejection without a question channel still records and guides (regressio
 // 传给打回处理，于是卡片输入没随决定回来时（nvim-tui 把输入当普通消息排队）既不追问，
 // 还把 agent 自己的话记成"人工意见"。以下五个用例钉住新的优先级：
 // 卡片（card）→ 追问（asked）→ 送审说明（submitter，且必须标明不是人工意见）。
+//
+// 2026-12-03 起 nvim-tui 宿主是**例外**：审阅浮窗与提问浮窗共用同一个 float 槽，追问浮窗会被
+// 审批收尾关掉、`ask` 永远等不到回答（整个 turn 挂住），所以该宿主上空 `ask` 次数是 0——不是
+// "卡片有 note 才不问"，而是"宿主根本没有第二个浮窗"。TC-4201..TC-4205 钉住这条。
 
 /** The raw approval record on disk (`noteSource` is spec-gate's addition, hidden by the typed view). */
 function approvalOnDisk(cwd: string): Record<string, unknown> | undefined {
@@ -817,7 +821,11 @@ test('TC-3901 a rejection reason typed into the CARD wins, and is not asked abou
     assert.equal(approval?.['state'], 'rejected')
     assert.equal(approval?.['note'], '验收标准不全或不准确', '记录的是卡片里的理由，不是送审说明')
     assert.equal(approval?.['noteSource'], 'card')
-    assert.equal(asked.length, 0, '卡片已有 note：不得再问"要改什么"')
+    assert.equal(
+        asked.length,
+        0,
+        'nvim-tui 宿主：打回后根本不追问（2026-12-03 单浮窗槽挂死），不是"卡片有 note 才不问"',
+    )
     assert.match(text, /人工意见：验收标准不全或不准确（来源：审批卡片输入）/)
     assert.equal(new MissionStoreRegistry().for(cwd).active('session-1')?.spec?.approvedAt, undefined)
 })
@@ -925,6 +933,129 @@ test('TC-3905 a follow-up that THROWS never blocks the rejection (the channel is
     assert.equal(approval?.['noteSource'], 'submitter')
     assert.match(text, /（来源：送审时的说明，不是人工意见）/)
     assert.equal(new MissionStoreRegistry().for(cwd).active('session-1')?.spec?.approvedAt, undefined)
+})
+
+// --- TUI 打回不再二次追问（2026-12-03 真机：单浮窗槽让追问变成挂死） -----------------------
+//
+// nvim-tui 的审阅浮窗与 `userQuestions` 的提问浮窗共用同一个 float 槽：`popup_core.lua` 只有一个
+// `S.float`，`open_float` 会顶掉当前浮窗，而审批侧收尾的 `approval_close_silent` 又会关掉刚开的
+// 提问浮窗。于是打回之后的追问浮窗一闪而过，`ask` 永远等不到回答 → 整个 turn 挂住、用户输入全部
+// 排队，只能 C-c。判定落在 `refusalForDecision`：只要 `ctx.get('nvim-tui')` 可用，`handleRejection`
+// 就**根本不调用** `askWhatToChange`——理由只取卡片（没有就记录为空），返回文案给出非阻塞的补充
+// 方式。IM / desktop / web 的追问逐字不变，且两边都不加超时（用户明确否决）。
+
+test('TC-4201 nvim-tui + card note: the card is the reason and the question is never asked (0 calls)', async () => {
+    const cwd = tempWorkspace('spec-gate-tui-skip-card-')
+    const tui = fakeTui(cwd)
+    const asked: unknown[] = []
+    const fake = createFakeHost({
+        cwd,
+        services: {
+            'nvim-tui': tui.api,
+            // A channel that WOULD answer: on an nvim-tui host it must not be asked at all.
+            userQuestions: questionsService(asked, (id) => ({ answers: [{ id, selected: [], custom: '改 AC-3' }] })),
+        },
+    })
+    apply(fake.ctx as never, { logFile: path.join(cwd, 'spec-gate.log'), approval: 'seam' })
+    await fake.runTool('spec_create', DRAFT)
+    tui.queue('spec:reject', 'reject:验收标准不全或不准确')
+    const text = runText(await fake.runTool('spec_approve', { note: '我已自查，可以批了' }))
+
+    const approval = approvalOnDisk(cwd)
+    assert.equal(approval?.['state'], 'rejected')
+    assert.equal(approval?.['note'], '验收标准不全或不准确', '理由就是卡片里选的那一项')
+    assert.equal(approval?.['noteSource'], 'card')
+    assert.equal(asked.length, 0, 'nvim-tui 宿主：打回后不得再发第二个阻塞提问')
+    assert.match(text, /人工意见：验收标准不全或不准确（来源：审批卡片输入）/)
+    assert.doesNotMatch(text, /直接发一条消息/, '有理由时不需要"补充说明"的提示')
+    assert.equal(new MissionStoreRegistry().for(cwd).active('session-1')?.spec?.approvedAt, undefined)
+})
+
+test('TC-4202 nvim-tui + 「其它」 (no note): returns at once and names the non-blocking way to explain', async () => {
+    const cwd = tempWorkspace('spec-gate-tui-skip-other-')
+    const tui = fakeTui(cwd)
+    const asked: unknown[] = []
+    const fake = createFakeHost({
+        cwd,
+        services: {
+            'nvim-tui': tui.api,
+            userQuestions: questionsService(asked, (id) => ({ answers: [{ id, selected: [], custom: '改 AC-3' }] })),
+        },
+    })
+    apply(fake.ctx as never, { logFile: path.join(cwd, 'spec-gate.log'), approval: 'seam' })
+    await fake.runTool('spec_create', DRAFT)
+    tui.queue('spec:reject', 'reject:other')
+    const text = runText(await fake.runTool('spec_approve', { note: '我已自查，可以批了' }))
+
+    const approval = approvalOnDisk(cwd)
+    assert.equal(approval?.['state'], 'rejected', '打回必须已生效（不是"等理由才生效"）')
+    assert.equal(approval?.['round'], 1)
+    assert.equal(approval?.['note'], undefined, '没有卡片理由就不写 note（送审说明不算）')
+    assert.equal(Object.hasOwn(approval ?? {}, 'noteSource'), false, '没有 note 就不得写 noteSource')
+    assert.equal(asked.length, 0, 'nvim-tui 宿主不追问：问了就是挂死')
+    assert.match(text, /如需说明要改什么，直接发一条消息即可（打回已生效，不会再弹提问）/)
+    assert.doesNotMatch(text, /送审说明：/, '送审说明不得顶替人的理由')
+    assert.match(text, /spec_create/, '重写回路照旧给出')
+    // The input box is still prefilled for the follow-up chat message.
+    assert.deepEqual(tui.inserted, ['打回原因：'])
+    assert.match(
+        fake.guardReason({ name: 'write', arguments: { file_path: 'src/server.ts' }, agent: fake.agent }) ?? '',
+        /尚未审批/,
+    )
+})
+
+test('TC-4205 nvim-tui without any userQuestions service: still no note, no noteSource, no submitter fallback', async () => {
+    const cwd = tempWorkspace('spec-gate-tui-skip-nonote-')
+    const tui = fakeTui(cwd)
+    const fake = createFakeHost({ cwd, services: { 'nvim-tui': tui.api } })
+    apply(fake.ctx as never, { logFile: path.join(cwd, 'spec-gate.log'), approval: 'seam' })
+    await fake.runTool('spec_create', DRAFT)
+    tui.queue('spec:reject', 'reject:other')
+    const text = runText(await fake.runTool('spec_approve', { note: '我已自查：AC 与用例齐全' }))
+
+    const approval = approvalOnDisk(cwd)
+    assert.equal(approval?.['state'], 'rejected')
+    assert.equal(approval?.['note'], undefined, 'TUI 上没有卡片理由时记录为空——送审说明不是人的理由')
+    assert.equal(Object.hasOwn(approval ?? {}, 'noteSource'), false)
+    assert.match(text, /直接发一条消息即可/)
+    // `spec_status` reads the same record and must not invent a reason either.
+    const status = runText(await fake.runTool('spec_status', {}))
+    assert.doesNotMatch(status, /送审说明：|人工意见：/)
+})
+
+test('TC-4203 no nvim-tui: the follow-up IS still asked and recorded as asked (IM/desktop unchanged)', async () => {
+    const cwd = tempWorkspace('spec-gate-notui-asked-')
+    const asked: unknown[] = []
+    const fake = createFakeHost({
+        cwd,
+        approvalOutcome: 'rejected',
+        services: { userQuestions: questionsService(asked, (id) => ({ answers: [{ id, selected: [], custom: '改 AC-3' }] })) },
+    })
+    apply(fake.ctx as never, { logFile: path.join(cwd, 'spec-gate.log'), reviewChannel: 'approval' })
+    await fake.runTool('spec_create', DRAFT)
+    const text = runText(await fake.runTool('spec_approve', { note: '送审说明：可以批了' }))
+
+    const approval = approvalOnDisk(cwd)
+    assert.equal(approval?.['note'], '改 AC-3', '非 TUI 通道照旧用追问的回答')
+    assert.equal(approval?.['noteSource'], 'asked')
+    assert.equal(asked.length, 1, '非 TUI 通道照旧追问一次（不加超时、不跳过）')
+    assert.doesNotMatch(text, /直接发一条消息/, '"直接发一条消息"只属于 TUI 路径')
+    assert.match(text, /先用一问一答的方式问清楚要点/, '非 TUI 的下一步指引不变')
+})
+
+test('TC-4204 no nvim-tui and no question channel: falls back to the submitter note, labelled', async () => {
+    const cwd = tempWorkspace('spec-gate-notui-submitter-')
+    const fake = createFakeHost({ cwd, approvalOutcome: 'rejected' })
+    apply(fake.ctx as never, { logFile: path.join(cwd, 'spec-gate.log') })
+    await fake.runTool('spec_create', DRAFT)
+    const text = runText(await fake.runTool('spec_approve', { note: '我已自查：AC 与用例齐全' }))
+
+    const approval = approvalOnDisk(cwd)
+    assert.equal(approval?.['state'], 'rejected', '打回本身必须生效')
+    assert.equal(approval?.['note'], '我已自查：AC 与用例齐全', '回退取送审说明')
+    assert.equal(approval?.['noteSource'], 'submitter', '没有可问的通道时才回退送审说明')
+    assert.match(text, /送审说明：我已自查：AC 与用例齐全（来源：送审时的说明，不是人工意见）/)
+    assert.doesNotMatch(text, /直接发一条消息/)
 })
 
 

@@ -15,6 +15,13 @@
  * The priority is therefore FIXED (card → asked → submitter) and only the card
  * note may skip the question; the submitter's note is a labelled fallback.
  *
+ * An nvim-tui host is the one place where the question is not asked AT ALL
+ * (2026-12-03): its review card and a question float share a single float slot,
+ * so the follow-up is torn down by the approval path's own cleanup and `ask`
+ * waits forever. There the reason is {@link cardRejectionNote} — the card's
+ * note or nothing. "Nothing" is deliberate: the agent's own "this is ready" is
+ * not the human's opinion, so it does not become the rejection reason.
+ *
  * @module dsh-spec-gate/rejection-note
  */
 
@@ -64,6 +71,21 @@ function cleanNote(value: string | undefined): string | undefined {
     return trimmed === '' ? undefined : trimmed
 }
 
+/**
+ * The reason a host that cannot ask records: the review card's note, or nothing.
+ *
+ * Used where the follow-up question is impossible (an nvim-tui host has ONE
+ * float slot, so the question float is closed by the review card's own cleanup
+ * and `ask` waits forever). No submitter fallback on purpose: a rejection with
+ * no human reason must record NO reason rather than the agent's own words.
+ * @param cardNote - what the human typed into the review card (`decision.note`).
+ * @returns the card note with its origin, or `undefined` when there is none.
+ */
+export function cardRejectionNote(cardNote: string | undefined): RejectionNote | undefined {
+    const card = cleanNote(cardNote)
+    return card === undefined ? undefined : { text: card, source: 'card' }
+}
+
 /** Input for {@link resolveRejectionNote}. */
 export interface RejectionNoteInput {
     /** What the human typed into the review card (`decision.note`). */
@@ -86,8 +108,8 @@ export interface RejectionNoteInput {
  * @returns the chosen note with its origin, or `undefined` when there is none.
  */
 export async function resolveRejectionNote(input: RejectionNoteInput): Promise<RejectionNote | undefined> {
-    const card = cleanNote(input.cardNote)
-    if (card !== undefined) return { text: card, source: 'card' }
+    const card = cardRejectionNote(input.cardNote)
+    if (card !== undefined) return card
     let asked: string | undefined
     try {
         asked = cleanNote(await input.ask())
