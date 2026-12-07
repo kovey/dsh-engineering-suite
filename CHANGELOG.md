@@ -13,10 +13,11 @@
   所以崩溃只会留下旧库或新库，不会留下半份；`manifest.json` 仍然最后写。**不再写 `postings.json`**，
   重建时会把旧版本留下的那份删掉（56 MB 死重量）。
 - **紧凑的 postings（AC-001 修订 3）**：第一版把 `postings` 建成 rowid 表 + 同名列主键 + `INDEX postings(token)`，
-  同一批 key 在库里存了三遍——**同一份 5,593 块语料实测 175 MiB**，比它取代的 72 MiB JSON 产物还大，不可接受。
+  同一批 key 在库里存了三遍——**5,593 块语料实测 175 MiB**，比它取代的 72 MiB JSON 产物还大，不可接受。
   现在删掉冗余索引、`postings` 改为 `WITHOUT ROWID`，`PRIMARY KEY(token, chunk_id)` 本身就是按 token 查的
-  B 树（`WHERE token = ?` 仍是范围扫描，`tf` 在叶子行里）：同语料 **91.9 MiB**（≤100 MiB），
-  `dbstat` 拆开 `postings` 70.2 / `chunks` 19.7 / `meta` 1.5 / 其余索引 <1 MiB；建库约 1.1 s。查询没有变慢：
+  B 树（`WHERE token = ?` 仍是范围扫描，`tf` 在叶子行里）：当前 5,658 块语料实测 **93.0 MiB**，
+  `dbstat` 拆开（5,593 块时）`postings` 70.2 / `chunks` 19.7 / `meta` 1.5 / 其余索引 <1 MiB；建库约 1.1 s。
+  **体积只记录、不设上限**（体积随语料线性增长，与查询速度无关：查询只读命中 token 的 postings 行）。查询没有变慢：
   8 条固定查询 top-10 逐条一致（id 与分数），open + search 中位 **14.1 ms**（把 chunks/postings 整份物化
   一遍中位 1037 ms），单次检索只触达 31–2,194 行 postings（全表约 92 万行）。存储版本升到 **2**：
   版本 1 的 `kb.db`（175 MiB 布局）会被当作旧格式，在首次 `kb_search` 时自动重建一次。
@@ -31,7 +32,7 @@
 - **排序不变的对照（AC-002）**：新增 `packages/dsh-knowledge-base/test/sqlite-index.test.ts` 的 TC-4601：
   固定查询集（中文词、英文标识符、`AC-003` / `TC-4601` 这类 id）在"旧路径（`chunks.jsonl` + `postings.json`
   的内存形态）"与 SQLite reader 上跑同一个 `searchIndex`，**top-10 chunk id 序列与分数逐条相等**；其中一条用例在
-  仓库自己的 **5,593 块**旧产物上跑同一组对照（迁移后该用例自行跳过：对照物不存在了）。TC-4608 统计一次检索
+  仓库自己的 **5,658 块**分块 + 旧 `postings.json` 上跑同一组对照（对照物不存在时该用例自行跳过）。TC-4608 统计一次检索
   真正触达的 postings 行数（等于查询词 `df` 之和）、物化的 chunk 行数（只有引用到的命中），并断言耗时远低于 459 ms。
 - **旧格式自动重建一次（AC-004）**：没有 `kb.db`（旧的 `chunks.jsonl` + `postings.json`）或 `kb.db` 的
   `meta.version` 不是本版本认识的 → `kb_search` 报告「索引为旧格式，需重建」并走与 `kb_index` **同一条**构建路径

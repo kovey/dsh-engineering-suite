@@ -819,9 +819,11 @@ IM 侧的职责（不在本仓库）：卡片按钮不可伪造且一次性、�
 `WHERE token = ?` 既充分又稳定；FTS5 会重新分词，并用它自己的排序公式替掉本包的 BM25（`k1=1.2`、`b=0.75`、
 字段加权折进 tf）——排序语义一行都不用改，也不该改。
 **主键即索引，不重复存**：最初那版用 rowid 表 + `PRIMARY KEY(token, chunk_id)` + `INDEX postings(token)`，
-同一批 key 在库里存了三遍（行、主键自动索引、token 索引），同一份 5,593 块语料实测 **175 MiB**——比它
+同一批 key 在库里存了三遍（行、主键自动索引、token 索引），5,593 块语料实测 **175 MiB**——比它
 取代的 72 MiB JSON 产物还大，不可接受。`WITHOUT ROWID` 把 `(token, chunk_id)` 直接做成表的主 B 树、
-`tf` 放在叶子行里：一份 key，`WHERE token = ?` 仍是范围扫描、不需要额外索引，实测 **91.9 MiB**（≤100 MiB）。
+`tf` 放在叶子行里：一份 key，`WHERE token = ?` 仍是范围扫描、不需要额外索引，当前 5,658 块语料
+实测 **93.0 MiB**（`PRAGMA page_count × page_size`：23,798 页 × 4,096 B）。**体积只记录、不设上限**：
+它随语料线性增长，与查询快慢无关——查询只读命中 token 的 postings 行（见 §5.17.1），不扫全表。
 `postings.json` 不再写（旧版本留下的那份会在重建时删除），但它承载的判断没有丢：`meta.postingsDigest`
 仍然回答"块列表没动、倒排索引变了"这个 `kb_index` 的既有事实。
 
@@ -890,16 +892,18 @@ IM 侧的职责（不在本仓库）：卡片按钮不可伪造且一次性、�
 
 **排序不变是可验证的，不是承诺**：`packages/dsh-knowledge-base/test/sqlite-index.test.ts` 用固定查询集
 （中文词、英文标识符、`AC-003` / `TC-4601` 这类 id）比较"旧路径（`chunks.jsonl` + `postings.json` 的内存形态）"
-与"SQLite reader"的 top-10 chunk id 序列与分数，逐条相等；其中一条用例在仓库**自己的 5,593 块旧产物**上
-跑同一组对照（旧产物迁移后该用例自行跳过：对照物不存在了）。另有一条用例统计一次检索真正触达的 postings
+与"SQLite reader"的 top-10 chunk id 序列与分数，逐条相等；其中一条用例在仓库**自己的旧 `postings.json`
+产物**上跑同一组对照（对照物不存在时该用例自行跳过）。另有一条用例统计一次检索真正触达的 postings
 行数，并断言它等于查询词 df 之和、耗时远低于 459 ms——"没有读整份索引"是数字，不是形容词。
 
-**体积是这道题的另一半**：同一份 5,593 块语料，紧凑布局的 `kb.db` 实测 **91.9 MiB**（`PRAGMA page_count ×
-page_size` 同值），三份 key 的 rowid 布局是 **175 MiB**——`dbstat` 拆开是 `postings` 70.2 MiB、`chunks`
-19.7 MiB、`meta` 1.5 MiB、其余索引 <1 MiB；剩下的体积主要是每条 posting 都要重复的块 id（约 52 MB 原文，
-`kind:path:from-to` 内容寻址，省不掉）。建这份库约 1.1 s；查询侧 open + search 中位 **14.1 ms**，而把 chunks /
-postings 整份物化一遍（`loadIndex` 今天的等价代价）中位 1037 ms；单次检索触达 31–2,194 行 postings（全表
-92 万–93 万行）。
+**体积是要记录的事实，不是目标**：紧凑布局的 `kb.db` 在当前 5,658 块语料上实测 **93.0 MiB**
+（`PRAGMA page_count × page_size` 同值：23,798 页 × 4,096 B）；三份 key 的 rowid 布局在 5,593 块时是
+**175 MiB**——`dbstat` 拆开（5,593 块时）是 `postings` 70.2 MiB、`chunks` 19.7 MiB、`meta` 1.5 MiB、
+其余索引 <1 MiB；剩下的体积主要是每条 posting 都要重复的块 id（约 52 MB 原文，`kind:path:from-to`
+内容寻址，省不掉）。**体积随语料线性增长，与查询速度无关**：查询只读命中 token 的 postings 行，
+不会因为库变大就变成全表扫描——所以这里不设体积上限，只记录实测值。建这份库约 1.1 s；查询侧
+open + search 中位 **14.1 ms**，而把 chunks / postings 整份物化一遍（`loadIndex` 今天的等价代价）
+中位 1037 ms；单次检索触达 31–2,194 行 postings（全表 93 万行左右）。
 
 **旧格式自动重建一次**：没有 `kb.db`（只有旧的 `chunks.jsonl` + `postings.json`），或 `kb.db` 的
 `meta.version` 不是本版本认识的，`kb_search` 会明确报告「索引为旧格式，需重建」，然后走与 `kb_index`

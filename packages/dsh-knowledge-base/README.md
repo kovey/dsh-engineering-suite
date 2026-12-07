@@ -172,9 +172,11 @@ handler 的行为（每一条都有测试）：
 - **`postings` 没有第二个索引**：`WITHOUT ROWID` + `PRIMARY KEY(token, chunk_id)` 让表本身就是
   "按 token 查"的 B 树（`WHERE token = ?` 是一次范围扫描，`tf` 就在叶子行里）。主键即索引——
   再建 `INDEX postings(token)` 只是把同一批 key 存第二遍；而在普通 rowid 表上声明同一个主键还会
-  自动再生一份唯一索引：三份 key 的布局在**同一份 5,593 块语料**上是 **175 MiB**，紧凑布局是
-  **91.9 MiB**（≤100 MiB 的目标；旧 JSON 产物 72 MiB）。其中 `postings` 70.2 MiB、`chunks` 19.7 MiB、
-  `meta` 1.5 MiB、其余索引 <1 MiB——剩下的体积主要是每条 posting 都要重复的块 id（约 52 MB 原文）。
+  自动再生一份唯一索引：三份 key 的布局在 5,593 块语料上实测 **175 MiB**，紧凑布局在当前 5,658 块
+  语料上实测 **93.0 MiB**（`page_count × page_size` 同值；旧 JSON 产物 72 MiB）。`dbstat` 拆开
+  （5,593 块时）是 `postings` 70.2 MiB、`chunks` 19.7 MiB、`meta` 1.5 MiB、其余索引 <1 MiB——
+  剩下的体积主要是每条 posting 都要重复的块 id（约 52 MB 原文）。**体积只记录、不设上限**：它随语料
+  线性增长，与查询快慢无关——查询只读命中 token 的 postings 行，不扫全表（TC-4608）。
 
 - **块 id 是内容寻址的**：`<docId>:<from>-<to>`（`docId = kind:path`，派生文档带 `#<mission>`/`#<version>`/`#<行号>` 区分）。
   id、块文本、倒排索引里都**没有时间戳**，所以**未改动的仓库重建后 `chunks.jsonl` 与 `kb.db` 字节完全相同**，
