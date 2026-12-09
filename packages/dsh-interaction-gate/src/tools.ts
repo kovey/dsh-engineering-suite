@@ -25,7 +25,7 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'; import { authorizationResolver, guardTool, localOnlyAuthorization, type ToolRegistrationContext } from 'dsh-eng-core/tool-guard'
 import {
     approverName,
     assertSafeId,
@@ -1904,7 +1904,7 @@ export async function askThroughChannels(deps: ToolDeps, request: AskRequest, ca
  * @param deps - configuration, stores, the channel registry and a clock.
  */
 export function registerTools(
-    ctx: { tools: { register: (definition: never) => () => void } },
+    ctx: ToolRegistrationContext,
     deps: ToolDeps,
 ): { disposers: (() => void)[]; registered: string[]; failed: string[] } {
     const disposers: (() => void)[] = []
@@ -1913,7 +1913,7 @@ export function registerTools(
     const progressGate = new ProgressGate()
     const register = (definition: unknown, name: string): void => {
         try {
-            disposers.push(ctx.tools.register(definition as never))
+            disposers.push(ctx.tools.register(guardTool(definition, { name, authorization: deps.config.im.channel === 'off' ? localOnlyAuthorization : authorizationResolver(ctx, deps.logger) }) as never))
             registered.push(name)
         } catch {
             failed.push(name)

@@ -1,3 +1,43 @@
+## [未发布]
+
+### 安全 · 未授权会话只能查知识库：17 个工具注册点统一走 `guardTool`（`dsh-eng-core` + 全部插件）
+
+工具面此前不区分调用者来自哪里。IM 首次接进来之后，"手机上一个没有授权的聊天会话"和"终端操作员"
+在插件看来完全一样：`spec_create`、`quality_gate_run`、`deploy_run`、写文件……谁都能调。上游
+`dsh-chat-interaction` 0.4.0 提供了 `api.authorization()`，本刀把它接成一道**默认拒绝**的闸门。
+
+- **四态解析（AC-001）**：新增 `packages/dsh-eng-core/src/authorization.ts`，结构性类型、**零新依赖**：
+  读 `ctx.get('chatInteraction')?.api.authorization()`（**无参数** = 当前 agent 回合的会话，不猜"最近活跃
+  的会话"）。四种答案：`unrestricted`（无服务 / 无 `authorization()` / `restricted:false`）、`authorized`、
+  `unauthorized`（`restricted:true` 且未授权）、`no-target`（`ok:false`：这个回合没有绑定的会话）。
+  解析失败（访问器抛错、方法抛错、回复不是对象）→ `unrestricted` + 一行日志：**读不到授权不得阻断本地面**，
+  这是否决项，不是偏好。
+- **包装器（AC-002）**：新增 `packages/dsh-eng-core/src/tool-guard.ts`（经子路径
+  `dsh-eng-core/tool-guard` 导出：主入口 `index.ts` 的导出面已达仓库预算，与 `dsh-eng-core/split` /
+  `dsh-eng-core/preview` 同一约定）。`guardTool(definition, { name, authorization })` 返回浅拷贝（`parameters` / `description` / 工具名等元数据不变，只替换 `execute`）；
+  调用时先解析授权，`unauthorized` 且工具不在白名单（**只有** `kb_search`、`kb_status`，集中在 eng-core 的
+  `CHAT_READONLY_TOOLS`）→ **不调用原 `execute`**，直接返回「本会话未获授权：只能查询知识库…」；
+  `authorized` / `unrestricted` / `no-target` 原样执行（同一个返回值、同一个同步抛出、同一个 `this`）。
+- **接线（AC-003）**：16 个包的 **17 个注册点**全部改为先 `guardTool(...)` 再 `ctx.tools.register(...)`——
+  15 个插件的 `registerTools` 本地包装、orchestrator 的 `split_plan`、suite-doctor 的
+  `suite_init`/`suite_config`。各工具的业务逻辑一行未改；插件侧不持有白名单（连 `CHAT_READONLY_TOOLS`
+  都不引用，只从 eng-core 拿 `guardTool` / `authorizationResolver`）。**接线在 17 个文件里都是 0 行净增**
+  （import 挂在已有的 `@deepseek-ai/dsh-tools` 行上、注册处的两行是原地替换）：这些文件都已超过
+  `maxFileLines`，`standards-check.sh` 的棘轮不允许存量债务变大，所以本刀不去碰任何行的行数。
+- **回归与证据（AC-004）**：新增 `packages/dsh-eng-core/test/authorization.test.ts` 的 TC-4901..TC-4909
+  （18 条用例）：四态 × 白名单内/外、`authorization()` 抛错 → `unrestricted` 且记日志、`restricted:false`、
+  `no-target`（含"不在回合内"）、包装器对 `unrestricted` 透明（返回值同一对象、同步抛出仍是同步、异步拒绝
+  仍是同一个 Promise）、元数据保留、未授权调 `spec_create` / `quality_gate_run` 被拒且**原 `execute` 0 次
+  调用**；TC-4909 是结构断言：扫描 `packages/*/src`，任何 `ctx.tools.register(` 不在 `guardTool` 里、
+  或 eng-core 之外出现 `CHAT_READONLY_TOOLS` 都直接失败。**既有用例全部未改动**（`verify.sh` 全绿）。
+- **已知边界**：`dsh-interaction-gate` 在 `im.channel=off` 下对 `chatInteraction` 仍是零触碰（既有硬约束，
+  0 次查找 / 0 次属性访问），因此该模式下的 4 个 `interaction_*` 工具按本地会话处理；它们只能提问/通知，
+  不能跑门禁、写 mission、部署或改代码。要堵上这个窄口需要先决定如何修改该插件的零触碰不变量。
+  详见 `docs/ARCHITECTURE.md` §5.40。
+- **使用者影响**：本地 TUI / SDK / 无 `chatInteraction` 的宿主行为**逐字不变**（`unrestricted`）；
+  唯一的可见变化发生在**未授权的聊天会话**里：除 `kb_search` / `kb_status` 外，所有工具返回一句拒绝文本
+  并说明"需要在已授权的会话里进行"，而不是执行后报错。
+
 ## [0.9.4] — 2026-12-07
 
 ### 性能 · 知识库索引改为 `node:sqlite` 单库：查询只读命中词的 postings，不再解析 56 MB JSON（`dsh-knowledge-base`）

@@ -38,6 +38,10 @@
       "types": "./dist/preview.d.ts",
       "default": "./dist/preview.js"
     },
+    "./tool-guard": {
+      "types": "./dist/tool-guard.d.ts",
+      "default": "./dist/tool-guard.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [

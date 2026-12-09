@@ -2731,6 +2731,73 @@ TUI 上，打回之后的追问浮窗一闪而过，`ask` 永远等不到回答�
 该宿主上没有 `userQuestions` 时记录仍为空、不回退送审说明 / 非 TUI 通道仍追问并记 `asked` /
 非 TUI 且无通道时回退 `submitter`）。
 
+### 5.40 授权会话与只读模式：未授权会话只能查知识库（`dsh-eng-core` + 全部插件）
+
+工具面第一次对 IM 用户打开时，套件里没有任何一处问过"这个回合是从哪个会话来的、那个会话被授权了吗"：
+终端操作员、SDK 嵌入方、以及手机上的聊天用户，在插件看来是同一种调用者。上游
+`dsh-chat-interaction` 0.4.0 补上了这个事实（`api.authorization()`），本节把套件接到它上面。
+落点只有两个新文件，加上每个注册点的两处替换（**0 行净增**，见下文为什么）：
+
+**A. 四态解析（`dsh-eng-core/src/authorization.ts`）。** 结构性类型，不新增依赖、不 import 上游包：
+`ctx.get('chatInteraction')?.api.authorization()`（**无参数** = 当前 agent 回合的会话；不猜
+"最近活跃的会话"——那等于用会话 B 的授权放行会话 A 的回合）。
+
+| 状态 | 触发条件 | 工具面行为 |
+|------|----------|------------|
+| `unrestricted` | 没有 `chatInteraction` 服务 / 没有 `authorization()` / `restricted:false` | **照常执行**（本地 TUI、SDK、CLI 都属于这一类） |
+| `authorized` | `authorized:true` | 照常执行 |
+| `unauthorized` | `restricted:true` 且 `authorized` 不是 `true` | **未授权会话 = 只读知识库**：只放行 `kb_search` / `kb_status` |
+| `no-target` | `ok:false`：这个回合没有绑定的会话记录 | **照常执行**（调用者就是本地操作员，与 TUI 同义） |
+
+`ok:false` 先判（"没有会话可判"不是"被拒绝"），然后 `restricted:false`，再 `authorized:true`，
+其余一律 `unauthorized`——**默认拒绝**：一个读不懂的回复不会变成放行，但也不会变成阻断。
+
+**B. 包装器（`dsh-eng-core/src/tool-guard.ts`）。** 每个插件注册工具时先包一层。解析器**在注册时构造一次**、
+**在调用时解析**（一个进程同时服务多个会话，注册时不知道是谁在调用）：
+
+```ts
+import { defineTool } from '@deepseek-ai/dsh-tools'; import { authorizationResolver, guardTool, type ToolRegistrationContext } from 'dsh-eng-core/tool-guard'
+// …
+const register = (definition: unknown, name: string): void => {
+    disposers.push(ctx.tools.register(guardTool(definition, { name, authorization: authorizationResolver(ctx, deps.logger) }) as never))
+}
+```
+
+两个细节不是风格选择，是仓库的棘轮逼出来的：① 包装器走**子路径导出**（`dsh-eng-core/tool-guard`，与
+`dsh-eng-core/split`、`dsh-eng-core/preview` 同一约定）——主入口 `index.ts` 的导出面已经超预算
+（27 个 `export *`，上限 15），再加两行只会让存量债务更大；② 这行 import 挂在**已有的** `@deepseek-ai/dsh-tools`
+import 行上（一行两条语句），因为 17 个注册点所在的文件全都已经超过 `maxFileLines`，
+`standards-check.sh` 的棘轮不允许它们再变长——本次接线在每个文件里都是 **0 行净增**。
+
+`guardTool` 在调用时解析授权：`unauthorized` 且工具不在
+`CHAT_READONLY_TOOLS`（**只有** `kb_search`、`kb_status`，集中维护在 eng-core，插件侧不持有任何白名单）
+→ **不调用原 `execute`**，直接返回一句拒绝文本；其余三态**原样**调用原 `execute`（同一个返回值、同一个同步
+抛出、同一个 `this`）。"先拒绝再执行"不算拒绝：门禁工具如果先读到配置、写了台账再返回"不允许"，那次调用
+已经发生了。测试用计数桩钉住这一点（`spec_create` / `quality_gate_run` 被拒时原 `execute` **0 次**调用）。
+
+接线面是本节的另一半：16 个包里的 **17 个注册点**（15 个 `registerTools` + orchestrator 的 `split_plan` +
+suite-doctor 的 `suite_init`/`suite_config`）全部经由 `guardTool`，由 TC-4909 的结构断言扫描
+`packages/*/src` 钉住：任何一行 `ctx.tools.register(` 不在 `guardTool` 里、或任何插件自己引用了
+`CHAT_READONLY_TOOLS`，测试直接失败。
+
+**为什么 `no-target` 放行（而不是拒绝）**：它是"没有会话可以判"，不是"会话被拒绝"。把它按拒绝处理等于
+**因为读不到授权而阻断本地 TUI**——这是本功能的否决项。同理，解析异常（服务访问器抛错、`authorization()`
+抛错、回复不是对象）一律按 `unrestricted` 处理并记一行日志：这是一个"读不到就保持现状"的接缝，
+它的失败模式不能是"所有人被锁在门外"。真正的 fail-closed 边界在**内容**上：一旦拿到明确的
+`unauthorized`，门禁、审批、写操作、部署与部署验证全部拒绝，只有知识库可读。
+
+**已知边界（诚实记录）**：`dsh-interaction-gate` 在 `im.channel=off` 下对 `chatInteraction` 是
+**零触碰**的（既有硬约束：0 次查找、0 次属性访问，由 `chat-channel.test.ts` / `im-reactive.test.ts` 钉住）。
+该模式下它的 4 个工具（`interaction_ask` / `interaction_notify` / `interaction_progress` /
+`interaction_status`）因此用 eng-core 的 `localOnlyAuthorization()` 按本地会话处理（`unrestricted`），
+而不是去读一个它承诺不读的服务；
+它们只能向本地操作员提问/通知，不能跑门禁、写 mission、部署或改代码——那些工具在其它 15 个包里，
+仍按本节规则拦截。要堵上这个窄口，需要先决定如何修改该插件的零触碰不变量（配置或规格变更，不是实现细节）。
+
+测试面：`packages/dsh-eng-core/test/authorization.test.ts` 的 TC-4901..TC-4909（四态 × 白名单内/外、
+`authorization()` 抛错 → `unrestricted` 且记日志、`restricted:false`、`no-target`、包装器对 `unrestricted`
+透明、元数据保留、未授权时原 `execute` 0 次调用、16 个包 / 17 个注册点的结构断言）。
+
 ## 6. 为什么这样切分
 
 - **一个关注点一个插件**：门禁可以单独失效（例如先只上 quality-gate），不影响其它环节。

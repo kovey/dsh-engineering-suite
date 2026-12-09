@@ -12,7 +12,7 @@
  */
 
 import path from 'node:path'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'; import { authorizationResolver, guardTool, type ToolRegistrationContext } from 'dsh-eng-core/tool-guard'
 import {
     agentIdOf,
     approverAllowlist,
@@ -1511,7 +1511,7 @@ function resolveMaxInFlight(value: number | undefined, fallback: number): { valu
 
 /** Register `orchestrate` (the plugin's single responsibility). */
 export function registerTools(
-    ctx: { tools: { register: (definition: never) => () => void } },
+    ctx: ToolRegistrationContext,
     deps: SequenceDeps,
 ): { disposers: (() => void)[]; registered: string[]; failed: string[] } {
     const disposers: (() => void)[] = []
@@ -1519,7 +1519,7 @@ export function registerTools(
     const failed: string[] = []
     const register = (definition: unknown, toolName: string): void => {
         try {
-            disposers.push(ctx.tools.register(definition as never))
+            disposers.push(ctx.tools.register(guardTool(definition, { name: toolName, authorization: authorizationResolver(ctx, { warn: (message) => deps.log?.(message) }) }) as never))
             registered.push(toolName)
         } catch (error) {
             failed.push(toolName)

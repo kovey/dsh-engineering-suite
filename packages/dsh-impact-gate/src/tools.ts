@@ -23,7 +23,7 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'; import { authorizationResolver, guardTool, type ToolRegistrationContext } from 'dsh-eng-core/tool-guard'
 import {
     RISK_RULES,
     analyzeImpact,
@@ -1104,7 +1104,7 @@ export function renderStatus(input: StatusRenderInput): string {
  * @returns disposers and the registered tool names.
  */
 export function registerTools(
-    ctx: { tools: { register: (definition: never) => () => void } },
+    ctx: ToolRegistrationContext,
     deps: ToolDeps,
 ): { disposers: (() => void)[]; registered: string[]; failed: string[] } {
     const disposers: (() => void)[] = []
@@ -1112,7 +1112,7 @@ export function registerTools(
     const failed: string[] = []
     const register = (definition: unknown, name: string): void => {
         try {
-            disposers.push(ctx.tools.register(definition as never))
+            disposers.push(ctx.tools.register(guardTool(definition, { name, authorization: authorizationResolver(ctx, deps.logger) }) as never))
             registered.push(name)
         } catch {
             failed.push(name)

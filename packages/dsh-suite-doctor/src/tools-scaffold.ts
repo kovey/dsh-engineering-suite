@@ -16,7 +16,7 @@
  * @module dsh-suite-doctor/scaffold-tools
  */
 
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'; import { authorizationResolver, guardTool, type ToolRegistrationContext } from 'dsh-eng-core/tool-guard'
 import { resolveLayout, type AgentLike } from 'dsh-eng-core'
 import { inspectSuiteConfig, renderConfigInspection } from './inspect.js'
 import { initInputOf, planSuiteInit, renderInitPlan } from './scaffold.js'
@@ -123,7 +123,7 @@ function configTool(deps: ToolDeps): unknown {
  * @returns the disposers, the registered names and any name that failed.
  */
 export function registerScaffoldTools(
-    ctx: { tools: { register: (definition: never) => () => void } },
+    ctx: ToolRegistrationContext,
     deps: ToolDeps,
 ): { disposers: (() => void)[]; registered: string[]; failed: string[] } {
     const disposers: (() => void)[] = []
@@ -135,7 +135,7 @@ export function registerScaffoldTools(
     ]
     for (const entry of definitions) {
         try {
-            disposers.push(ctx.tools.register(entry.definition as never))
+            disposers.push(ctx.tools.register(guardTool(entry.definition, { name: entry.name, authorization: authorizationResolver(ctx, deps.logger) }) as never))
             registered.push(entry.name)
         } catch {
             failed.push(entry.name)

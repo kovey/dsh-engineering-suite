@@ -7,7 +7,7 @@ import path from 'node:path'
 import { tuiReview, type NvimTuiLike, type ReviewArtifacts } from './review.js'
 import { approvalArtifacts, delegatedCallerOf, reviewThroughQuestions, type QuestionsLike } from './review-questions.js'
 import { assertMandateReusable, assertTestDesignApproved, renderApprovalPrompt } from './spec-approval.js'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'; import { authorizationResolver, guardTool, type ToolRegistrationContext } from 'dsh-eng-core/tool-guard'
 import {
     approvalStrength,
     approverAllowlist,
@@ -809,7 +809,7 @@ async function commitBudgetAmendment(input: {
 
 /** Register every spec-gate tool. */
 export function registerTools(
-    ctx: { tools: { register: (definition: never) => () => void } },
+    ctx: ToolRegistrationContext,
     deps: ToolDeps,
 ): { disposers: (() => void)[]; registered: string[]; failed: string[]; lastError?: string } {
     const disposers: (() => void)[] = []
@@ -819,7 +819,7 @@ export function registerTools(
 
     const register = (definition: unknown, name: string): void => {
         try {
-            disposers.push(ctx.tools.register(definition as never))
+            disposers.push(ctx.tools.register(guardTool(definition, { name, authorization: authorizationResolver(ctx, deps.logger) }) as never))
             registered.push(name)
         } catch (error) {
             failed.push(name)

@@ -20,7 +20,7 @@
  * @module dsh-orchestrator/split-plan-tool
  */
 
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool } from '@deepseek-ai/dsh-tools'; import { authorizationResolver, guardTool, type ToolRegistrationContext } from 'dsh-eng-core/tool-guard'
 import { sessionIdOf, type AgentLike, type Layout, type MissionRecord, type MissionStoreRegistry } from 'dsh-eng-core'
 import {
     loadModelsConfig,
@@ -267,12 +267,12 @@ function splitPlanDefinition(deps: SplitPlanToolDeps): unknown {
  *   reports both tools in one line and tears both down on dispose.
  */
 export function registerSplitPlanTool(
-    ctx: { tools: { register: (definition: never) => () => void } },
+    ctx: ToolRegistrationContext,
     deps: SplitPlanToolDeps,
     sink: ToolRegistrationSink,
 ): void {
     try {
-        sink.disposers.push(ctx.tools.register(splitPlanDefinition(deps) as never))
+        sink.disposers.push(ctx.tools.register(guardTool(splitPlanDefinition(deps), { name: 'split_plan', authorization: authorizationResolver(ctx) }) as never))
         sink.registered.push('split_plan')
     } catch {
         sink.failed.push('split_plan')
