@@ -110,11 +110,36 @@ function host(
     return Object.assign(fake, { approvals })
 }
 
-/** Bind a mission to the fake host's session so gates are recorded. */
+/**
+ * Bind a mission to the fake host's session so gates are recorded.
+ *
+ * The specification is written AND approved here: stage admission
+ * (`dsh-eng-core/stage-admission`) refuses `secret_scan` / `dependency_audit`
+ * on a mission without `spec.approvedAt`, so a bare `MissionStore.create()`
+ * record is no longer a legal fixture for "run a gate". The record written here
+ * is the one `spec_approve` leaves behind.
+ */
 function bindMission(cwd: string, sessionId = 'session-1'): string {
     const store = new MissionStoreRegistry().for(cwd)
     const mission = store.create({ title: '供应链门禁', cwd, sessionId })
     store.bindSession(sessionId, mission.id, 'implement')
+    const now = Date.now()
+    store.update(mission.id, (record) => ({
+        status: 'spec-approved',
+        spec: {
+            title: record.title,
+            background: '',
+            requirements: [],
+            acceptanceCriteria: [],
+            fileBoundaries: ['src/**'],
+            negativeConstraints: [],
+            revision: 1,
+            createdAt: now,
+            updatedAt: now,
+            approvedAt: now,
+            approvedBy: 'test',
+        },
+    }))
     return mission.id
 }
 

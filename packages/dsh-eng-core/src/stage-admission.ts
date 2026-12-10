@@ -17,18 +17,18 @@
  *
  * Two scoping rules, both deliberate and both conservative:
  *
- *  - The approval requirement applies once the specification FLOW has started
- *    (`mission.spec` is recorded, which is what `spec_create` writes). A bare
- *    mission record — `MissionStore.create()` called directly by an API
- *    embedding or a unit test — has no specification to approve yet, and the
- *    gate keeps its historical behaviour there. The reported defect (a spec
- *    submitted 46 minutes before it was approved) is inside the rule.
+ *  - The approval requirement is LITERAL: a bound mission without
+ *    `mission.spec?.approvedAt` may not run a table tool. "No specification was
+ *    ever submitted" is not an exemption — a bare mission record
+ *    (`MissionStore.create()` called directly by an API embedding, a chat turn
+ *    or a unit test) is exactly the state a gate must not run in, because
+ *    nothing was approved. An earlier revision scoped the rule to
+ *    `mission.spec !== undefined`, which left that hole open: a mission that
+ *    never ran `spec_create` could still gate, delegate and record evidence.
  *  - The implement-stage requirement applies to a mission that has entered the
- *    gated pipeline: a recorded specification AND a recorded stage. Role-guard's
- *    split admission owns the stage question for a mission that never submitted
- *    a specification, and a mission with no stage has no "advance to implement"
- *    step to point the caller at (the same convention spec-gate's code-stage
- *    rule uses).
+ *    gated pipeline (a recorded stage). A mission with no stage has no "advance
+ *    to implement" step to point the caller at (the same convention spec-gate's
+ *    code-stage rule uses).
  *
  * An unparseable `mission.json` is not distinguishable from "no mission" through
  * `resolveForAgent` (both are `undefined`); the tools on this list resolve their
@@ -118,11 +118,6 @@ export interface StageAdmissionCall extends Omit<StageAdmissionInput, 'stores'> 
  */
 const DEFAULT_STORES = new MissionStoreRegistry({})
 
-/** Whether the specification flow has started for this mission (`spec_create` ran). */
-function specFlowStarted(mission: MissionRecord): boolean {
-    return mission.spec !== undefined
-}
-
 /** Whether the mission has entered a pipeline stage (`orchestrate` ran). */
 function pipelineStarted(mission: MissionRecord): boolean {
     return mission.stage !== undefined && mission.stage !== ''
@@ -146,7 +141,7 @@ export function unreadableMissionRefusal(toolName: string, reason: string): stri
 /** The stage rule, for tools that declare one. */
 function stageRefusal(toolName: string, mission: MissionRecord): string | undefined {
     if (!IMPLEMENT_STAGE_TOOLS.includes(toolName)) return undefined
-    if (!specFlowStarted(mission) || !pipelineStarted(mission)) return undefined
+    if (!pipelineStarted(mission)) return undefined
     if (mission.stage === 'implement') return undefined
     return wrongStageRefusal(toolName, mission.id, mission.stage ?? '')
 }
@@ -167,10 +162,12 @@ export function resolveStageAdmission(input: StageAdmissionInput): { refusal?: s
     const store = input.stores.for(input.cwd ?? sessionCwd(input.agent))
     const mission = store.resolveForAgent(input.agent)
     // Unbound = the historical non-mission surface (an API embedding, a chat
-    // before `spec_create`, a unit test): only a BOUND mission is judged. A read
-    // that THROWS is different, and `stageAdmissionRefusal` refuses it.
+    // that never started a mission): only a BOUND mission is judged. A read that
+    // THROWS is different, and `stageAdmissionRefusal` refuses it.
     if (mission === undefined) return {}
-    if (specFlowStarted(mission) && mission.spec?.approvedAt === undefined) {
+    // A BOUND mission is judged literally: no approved specification, no table
+    // tool — a bare record that never ran `spec_create` included.
+    if (mission.spec?.approvedAt === undefined) {
         return { refusal: specNotApprovedRefusal(input.toolName, mission.id) }
     }
     const stage = stageRefusal(input.toolName, mission)

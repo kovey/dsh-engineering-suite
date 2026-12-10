@@ -1,5 +1,13 @@
 /**
- * TC-5101..TC-5107: stage admission — a gate cannot run before the spec is approved.
+ * TC-5101..TC-5107 + TC-5203..TC-5206: stage admission — a gate cannot run
+ * before the spec is approved.
+ *
+ * TC-5203..TC-5205 are this revision's tightening: a BARE mission (created by
+ * `MissionStore.create()`, never through `spec_create`) is not an approved one.
+ * An earlier revision only refused a mission with a *recorded but unapproved*
+ * spec, so a bare record could still gate, delegate and record evidence; the
+ * cases below pin the literal rule. TC-5206 ("an unbound session is admitted")
+ * is the case TC-5106 already covers — the same fixture, no second copy.
  *
  * The interesting half of these cases is the NEGATIVE, exactly like the chat
  * authorization suite next door: a refusal must be proven to have stopped the
@@ -133,6 +141,33 @@ function missionFixture(options: { approved?: boolean; stage?: string; submitted
     }))
     return { cwd, agent, store, missionId: mission.id }
 }
+
+// --- a bare mission is not an approved one (this revision's tightening) -----
+
+test('TC-5203 a bare mission (never spec_create) refuses quality_gate_run, zero executes', () => {
+    const { agent, store, missionId } = missionFixture({ submitted: false })
+    assert.equal(store.read(missionId)?.spec, undefined, 'the fixture really is a bare mission')
+    const { result, calls } = runGuarded('quality_gate_run', agent, { only: ['test'] })
+    assert.equal(result, specNotApprovedRefusal('quality_gate_run', missionId), 'a bare mission is refused by the table, not admitted')
+    assert.match(String(result), /需要先有已批准的规格/)
+    assert.equal(calls.length, 0, 'the gate runner must never be reached')
+})
+
+test('TC-5204 a bare mission refuses team_delegate with the spec refusal, zero delegate calls', () => {
+    const { agent, missionId } = missionFixture({ submitted: false })
+    const { result, calls } = runGuarded('team_delegate', agent, { role: 'qa', task: '跑验证' })
+    assert.equal(result, specNotApprovedRefusal('team_delegate', missionId), 'the spec rule fires before the stage rule: nothing was approved')
+    assert.match(String(result), /规格批准前只允许澄清需求/)
+    assert.equal(calls.length, 0, 'no child may be started')
+})
+
+test('TC-5205 a bare mission refuses evidence_record and writes no evidence row', () => {
+    const { agent, store, missionId } = missionFixture({ submitted: false })
+    const { result, calls } = runGuarded('evidence_record', agent, { kind: 'command', command: 'node --test', summary: 'x' })
+    assert.equal(result, specNotApprovedRefusal('evidence_record', missionId))
+    assert.equal(calls.length, 0, 'the evidence writer must never be reached')
+    assert.equal(store.readEvidence(missionId).length, 0, 'the ledger stays empty after the refusal')
+})
 
 // --- 正向场景 ---------------------------------------------------------------
 

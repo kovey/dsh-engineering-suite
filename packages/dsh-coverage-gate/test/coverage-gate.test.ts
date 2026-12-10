@@ -99,7 +99,15 @@ function host(cwd: string, config: Record<string, unknown> = {}): FakeHost {
     return fake
 }
 
-/** Bind a fresh mission to the fake host's session. */
+/**
+ * Bind a fresh mission to the fake host's session, with the specification
+ * approved.
+ *
+ * Stage admission (`dsh-eng-core/stage-admission`) refuses `coverage_check` /
+ * `flaky_check` on a mission without `spec.approvedAt`: a bare
+ * `MissionStore.create()` record is no longer a legal fixture for "run a gate".
+ * The record written here is the one `spec_approve` leaves behind.
+ */
 function bindMission(
     cwd: string,
     title: string,
@@ -108,6 +116,23 @@ function bindMission(
     const store = new MissionStoreRegistry().for(cwd)
     const mission = store.create({ title, cwd, sessionId })
     store.bindSession(sessionId, mission.id)
+    const now = Date.now()
+    store.update(mission.id, (record) => ({
+        status: 'spec-approved',
+        spec: {
+            title: record.title,
+            background: '',
+            requirements: [],
+            acceptanceCriteria: [],
+            fileBoundaries: ['src/**'],
+            negativeConstraints: [],
+            revision: 1,
+            createdAt: now,
+            updatedAt: now,
+            approvedAt: now,
+            approvedBy: 'test',
+        },
+    }))
     return { id: mission.id, store }
 }
 

@@ -197,7 +197,17 @@ function harnessFor(cwd: string, options: HarnessOptions = {}): Harness {
     return { host, stores, config, deps, run, text }
 }
 
-/** Create a delivered mission with a quality gate and (by default) a receipt. */
+/**
+ * Create a delivered mission with an approved specification, a quality gate and
+ * (by default) a receipt.
+ *
+ * The spec is written and approved BEFORE anything else: stage admission
+ * (`dsh-eng-core/stage-admission`) refuses `deploy_plan` / `deploy_run` /
+ * `deploy_verify` / `deploy_rollback` on a mission without `spec.approvedAt`, so
+ * a bare `MissionStore.create()` record is no longer a legal fixture for a
+ * deploy surface. The record written here is the one `spec_approve` leaves
+ * behind — "delivered" means the work had an approved specification.
+ */
 function deliveredMission(
     stores: MissionStoreRegistry,
     cwd: string,
@@ -205,6 +215,23 @@ function deliveredMission(
 ): { store: ReturnType<MissionStoreRegistry['for']>; missionId: string; fingerprint: ReturnType<typeof gitFingerprint> } {
     const store = stores.for(cwd)
     const mission = store.create({ title: 'deploy fixture', cwd })
+    const now = Date.now()
+    store.update(mission.id, (record) => ({
+        status: 'spec-approved',
+        spec: {
+            title: record.title,
+            background: '',
+            requirements: [],
+            acceptanceCriteria: [],
+            fileBoundaries: ['src/**'],
+            negativeConstraints: [],
+            revision: 1,
+            createdAt: now,
+            updatedAt: now,
+            approvedAt: now,
+            approvedBy: 'test',
+        },
+    }))
     const fingerprint = options.fingerprint ?? gitFingerprint(cwd, { excludePaths: [store.layout.rootDir] })
     let gateId = '(no-gate)'
     if (options.gate !== false) {

@@ -72,7 +72,15 @@ function gitWorkspace(prefix: string): string {
     return cwd
 }
 
-/** Bind a fresh mission to the fake host's session. */
+/**
+ * Bind a fresh mission to the fake host's session, with the specification
+ * approved.
+ *
+ * Stage admission (`dsh-eng-core/stage-admission`) refuses `quality_gate_run`
+ * on a mission without `spec.approvedAt`: a bare `MissionStore.create()` record
+ * is no longer a legal fixture for "run a gate". The record written here is the
+ * one `spec_approve` leaves behind.
+ */
 function bindMission(
     cwd: string,
     title: string,
@@ -81,7 +89,29 @@ function bindMission(
     const store = new MissionStoreRegistry().for(cwd)
     const mission = store.create({ title, cwd, sessionId })
     store.bindSession(sessionId, mission.id)
+    approveSpec(store, mission.id)
     return { id: mission.id, store }
+}
+
+/** Write the approved specification `spec_approve` leaves on the mission record. */
+function approveSpec(store: ReturnType<MissionStoreRegistry['for']>, missionId: string): void {
+    const now = Date.now()
+    store.update(missionId, (record) => ({
+        status: 'spec-approved',
+        spec: {
+            title: record.title,
+            background: '',
+            requirements: [],
+            acceptanceCriteria: [],
+            fileBoundaries: ['src/**'],
+            negativeConstraints: [],
+            revision: 1,
+            createdAt: now,
+            updatedAt: now,
+            approvedAt: now,
+            approvedBy: 'test',
+        },
+    }))
 }
 
 test('the plugin declares its name and required services', () => {
@@ -154,6 +184,7 @@ test('quality_gate_run returns PASS, records the gate and clears pending writes'
     const stores = new MissionStoreRegistry().for(cwd)
     const mission = stores.create({ title: 'gate', cwd, sessionId: 'session-1' })
     stores.bindSession('session-1', mission.id)
+    approveSpec(stores, mission.id)
 
     await write(fake)
     // A *full* run (no `only`/`phase`): only this may clear the pending-write
@@ -349,6 +380,7 @@ test('the host change budget blocks a runaway diff (docs.md §9)', async () => {
     const stores = new MissionStoreRegistry().for(cwd)
     const mission = stores.create({ title: 'budget', cwd, sessionId: 'session-1' })
     stores.bindSession('session-1', mission.id)
+    approveSpec(stores, mission.id)
     const blocked = runText(await strict.runTool('quality_gate_run', {}))
     assert.match(blocked, /质量门禁：BLOCK/)
     assert.match(blocked, /limit-changed-files/)

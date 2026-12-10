@@ -23,12 +23,37 @@ function host(cwd: string) {
     return fake
 }
 
-/** Put the fake host's session on a mission in the `implement` (developer) stage. */
+/**
+ * Put the fake host's session on a mission in the `implement` (developer) stage,
+ * with an approved specification.
+ *
+ * Stage admission (`dsh-eng-core/stage-admission`) refuses `team_delegate` on a
+ * mission without `spec.approvedAt` — even in the implement stage — so a bare
+ * `MissionStore.create()` record is no longer a legal fixture for a delegation.
+ * The record written here is the one `spec_approve` leaves behind.
+ */
 function missionInImplement(cwd: string): string {
     const store = new MissionStoreRegistry().for(cwd)
     store.create({ id: 'mission-stage-role', title: 'stage role', cwd, sessionId: 'session-1' })
     store.bindSession('session-1', 'mission-stage-role', 'implement')
-    store.update('mission-stage-role', () => ({ stage: 'implement' }))
+    const now = Date.now()
+    store.update('mission-stage-role', (record) => ({
+        stage: 'implement',
+        status: 'spec-approved',
+        spec: {
+            title: record.title,
+            background: '',
+            requirements: [],
+            acceptanceCriteria: [],
+            fileBoundaries: ['src/**'],
+            negativeConstraints: [],
+            revision: 1,
+            createdAt: now,
+            updatedAt: now,
+            approvedAt: now,
+            approvedBy: 'test',
+        },
+    }))
     store.writeStageResult('mission-stage-role', {
         stageId: 'implement',
         attempt: 1,

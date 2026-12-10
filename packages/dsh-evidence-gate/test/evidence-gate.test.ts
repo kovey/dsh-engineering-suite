@@ -481,8 +481,34 @@ test('evidence_status turns green once the spec, gate and evidence are in place'
 
 test('mission_complete blocks without an approved specification', async () => {
     const { fake, store } = rig()
-    const missionId = seedMission(store, fake.cwd, { approved: false })
-    await recordProof(fake, missionId)
+    // Stage admission (`dsh-eng-core/stage-admission`) refuses `mission_complete`
+    // on the CALLER's mission when it has no `spec.approvedAt`. The caller is
+    // therefore bound to its own approved mission and names the unapproved one
+    // explicitly — the delivery checklist's own spec check is what this case is
+    // about, not the admission rule in front of it.
+    const missionId = seedMission(store, fake.cwd, { id: 'M-1', approved: false })
+    seedMission(store, fake.cwd, { id: 'M-caller' })
+    // Everything else IS in place for the target: two successful proof rows and a
+    // fresh full-scope PASS. They are written through the store because the tool
+    // path is exactly what admission refuses for an unapproved mission.
+    store.appendEvidence(missionId, {
+        kind: 'command',
+        summary: 'command 证据',
+        recordedBy: 'test',
+        command: 'pnpm test',
+        exitCode: 0,
+        outputDigest: sha256('ok'),
+        outputTail: 'ok',
+    })
+    store.appendEvidence(missionId, {
+        kind: 'test',
+        summary: 'test 证据',
+        recordedBy: 'test',
+        command: 'node --test test/*.test.ts',
+        exitCode: 0,
+        outputDigest: sha256('ok'),
+        outputTail: 'ok',
+    })
     await sleep(5)
     recordGate(store, missionId)
     const run = await fake.runTool('mission_complete', { missionId })
@@ -655,7 +681,21 @@ test('force can never bypass the gate, the spec or a stale gate', async () => {
 
     const unapproved = rig({ config: { allowForceOverride: true } })
     const other = seedMission(unapproved.store, unapproved.fake.cwd, { id: 'M-2', approved: false })
-    await recordProof(unapproved.fake, other, ['command'])
+    // The caller is approved so the call reaches the checklist; `missionId`
+    // points it at the unapproved mission (stage admission would otherwise refuse
+    // the call before the spec check this block is about could run).
+    seedMission(unapproved.store, unapproved.fake.cwd, { id: 'M-caller' })
+    // One successful proof row (no `test` row) and a fresh PASS gate, written
+    // through the store: `force` may relax the missing kind, never the spec.
+    unapproved.store.appendEvidence(other, {
+        kind: 'command',
+        summary: 'command 证据',
+        recordedBy: 'test',
+        command: 'pnpm test',
+        exitCode: 0,
+        outputDigest: sha256('ok'),
+        outputTail: 'ok',
+    })
     await sleep(5)
     recordGate(unapproved.store, other)
     const specText = runText(await unapproved.fake.runTool('mission_complete', { missionId: other, force: true }))
@@ -1464,8 +1504,10 @@ test('an adopted standards gate must pass for this round of the code (regression
     const fake = createFakeHost({ cwd })
     apply(fake.ctx as never, { logFile: path.join(cwd, 'evidence-gate.log'), requireStandardsGate: true })
     const store = new MissionStoreRegistry().for(cwd)
-    const mission = store.create({ title: '规范门禁', cwd, sessionId: 'session-1' })
-    store.bindSession('session-1', mission.id, 'implement')
+    // The fixture binds an APPROVED mission (the record `spec_approve` leaves
+    // behind): stage admission refuses `evidence_record` / `mission_complete` on a
+    // bare mission, and every case below is about the delivery checklist.
+    const missionId = seedMission(store, cwd, { title: '规范门禁' })
     const recorded = await fake.runTool('evidence_record', {
         kind: 'test',
         summary: '跑测试',
@@ -1483,11 +1525,11 @@ test('an adopted standards gate must pass for this round of the code (regression
     assert.match(missingText, /不能交付/)
     assert.match(missingText, /❌ 规范门禁/)
     assert.match(missingText, /standards_check/)
-    assert.equal(store.read(mission.id)?.status !== 'delivered', true, 'no receipt was issued')
+    assert.equal(store.read(missionId)?.status !== 'delivered', true, 'no receipt was issued')
 
     // A PASS recorded BEFORE the newest evidence proves nothing about this code.
-    store.recordGate(mission.id, { source: 'dsh-standards-gate', state: 'PASS', reason: '上一轮', results: [] })
-    const gatesDir = path.join(cwd, '.dsh', 'missions', mission.id, 'gates')
+    store.recordGate(missionId, { source: 'dsh-standards-gate', state: 'PASS', reason: '上一轮', results: [] })
+    const gatesDir = path.join(cwd, '.dsh', 'missions', missionId, 'gates')
     for (const name of fs.readdirSync(gatesDir)) {
         const file = path.join(gatesDir, name)
         const record = JSON.parse(fs.readFileSync(file, 'utf8'))
@@ -1504,7 +1546,7 @@ test('an adopted standards gate must pass for this round of the code (regression
     // deliberate: a gate recorded in the SAME millisecond as the evidence is
     // treated as stale (fail closed), exactly like the quality gate's own rule.
     await new Promise((resolve) => setTimeout(resolve, 5))
-    store.recordGate(mission.id, { source: 'dsh-standards-gate', state: 'PASS', reason: '本轮无新增违规', results: [] })
+    store.recordGate(missionId, { source: 'dsh-standards-gate', state: 'PASS', reason: '本轮无新增违规', results: [] })
     const after = await fake.runTool('mission_complete', {})
     const text = runText(after)
     assert.doesNotMatch(text, /早于最新证据/)
@@ -1522,18 +1564,19 @@ test('a hand-written standards gate is treated as a forgery (regression)', async
     const fake = createFakeHost({ cwd })
     apply(fake.ctx as never, { logFile: path.join(cwd, 'evidence-gate.log'), requireStandardsGate: true })
     const store = new MissionStoreRegistry().for(cwd)
-    const mission = store.create({ title: '伪造规范门禁', cwd, sessionId: 'session-1' })
-    store.bindSession('session-1', mission.id, 'implement')
+    // Same approved fixture as above: a bare mission is refused by stage
+    // admission before the forgery check this case is about can run.
+    const missionId = seedMission(store, cwd, { title: '伪造规范门禁' })
     await fake.runTool('evidence_record', { kind: 'test', summary: '测试', command: 'node --test', exitCode: 0, output: 'ok' })
 
     // Hand-write a PASS whose timestamp is in the future, i.e. maximally fresh.
-    const gatesDir = path.join(cwd, '.dsh', 'missions', mission.id, 'gates')
+    const gatesDir = path.join(cwd, '.dsh', 'missions', missionId, 'gates')
     fs.mkdirSync(gatesDir, { recursive: true })
     fs.writeFileSync(
         path.join(gatesDir, 'GATE-forged.json'),
         JSON.stringify({
             id: 'GATE-forged',
-            missionId: mission.id,
+            missionId,
             source: 'dsh-standards-gate',
             state: 'PASS',
             checkedAt: Date.now() + 1_000,
@@ -1544,14 +1587,14 @@ test('a hand-written standards gate is treated as a forgery (regression)', async
     const out = runText(await fake.runTool('mission_complete', {}))
     assert.match(out, /❌ 规范门禁/)
     assert.match(out, /视为伪造/)
-    assert.equal(store.read(mission.id)?.status !== 'delivered', true, 'no receipt for a forged gate')
+    assert.equal(store.read(missionId)?.status !== 'delivered', true, 'no receipt for a forged gate')
 
     // A record made THROUGH the store (which writes the ledger row) passes the
     // forgery check — the check is about provenance, not about the file. The
     // hand-written file is removed first: its future timestamp would otherwise
     // stay the "newest" record and keep deciding (fail-closed, but confusing).
     fs.rmSync(path.join(gatesDir, 'GATE-forged.json'))
-    store.recordGate(mission.id, { source: 'dsh-standards-gate', state: 'PASS', reason: '真实记录', results: [] })
+    store.recordGate(missionId, { source: 'dsh-standards-gate', state: 'PASS', reason: '真实记录', results: [] })
     const after = runText(await fake.runTool('mission_complete', {}))
     assert.doesNotMatch(after, /视为伪造/)
 })

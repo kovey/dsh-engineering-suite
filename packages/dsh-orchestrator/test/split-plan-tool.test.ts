@@ -11,8 +11,9 @@ import path from 'node:path'
 import test, { after } from 'node:test'
 import { MissionStoreRegistry, resolveLayout, type MissionStore } from 'dsh-eng-core'
 import { readSplitPlan, splitPlanDigest, type SplitPlan } from 'dsh-eng-core/split'
-import { createFakeHost, runText, tempWorkspace, type FakeHost } from 'dsh-eng-core/testing'
+import { createFakeHost, fakeAgent, runText, tempWorkspace, type FakeHost } from 'dsh-eng-core/testing'
 import { apply } from '../dist/index.js'
+import { runSplitPlanTool } from '../dist/split-plan-tool.js'
 
 const hosts: FakeHost[] = []
 
@@ -274,12 +275,30 @@ test('a session without a mission is told to start one (no plan is written for n
     assert.equal(fs.existsSync(path.join(resolveLayout(cwd).missionsDir, 'm1')), false)
 })
 
-test('a mission without a specification is refused (no AC oracle, no plan)', async () => {
+test('a mission without an approved specification is refused before any split check runs', async () => {
     const cwd = tempWorkspace('split-plan-nospec-')
     const fake = host(cwd)
     missionWithSpec(fake, { spec: false })
 
     const text = await call(fake, { tasks: tasks() })
+
+    // The centralized admission table (`dsh-eng-core/stage-admission`) answers
+    // BEFORE the tool body: a bound mission without `spec.approvedAt` may not run
+    // `split_plan`, and the sentence names the two steps that fix it.
+    assert.match(text, /需要先有已批准的规格/)
+    assert.match(text, /spec_approve/)
+    assert.equal(fs.existsSync(path.join(resolveLayout(cwd).missionsDir, 'm1', 'split')), false)
+})
+
+test('the split_plan body still refuses a specification-less mission when called directly', () => {
+    // Defence in depth: `runSplitPlanTool` is exported, so a programmatic caller
+    // that bypasses tool registration still gets the AC-oracle refusal. The tool
+    // path never reaches it — admission refuses first (the case above).
+    const cwd = tempWorkspace('split-plan-nospec-direct-')
+    const fake = host(cwd)
+    missionWithSpec(fake, { spec: false })
+
+    const text = runSplitPlanTool({ stores: new MissionStoreRegistry() }, { tasks: tasks() }, { agent: fakeAgent(cwd) })
 
     assert.match(text, /还没有规格/)
     assert.match(text, /spec_create/)

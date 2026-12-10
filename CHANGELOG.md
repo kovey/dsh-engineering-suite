@@ -15,9 +15,10 @@
   `mission.stage === 'implement'`。插件不持有任何条目：17 个注册点一行未改。
 - **判定从 mission 记录读（AC-002）**：`resolveStageAdmission({ stores, toolName, agent })` —— 未绑定
   mission 放行（API 嵌入 / 聊天 / `spec_create` 之前的非 mission 场景）；工具不在表里放行（连 store 都不读）；
-  `mission.spec` 已记录但 `spec.approvedAt` 缺失 → 拒绝并给出"先 `test_design_review` → `spec_approve`"；
-  `team_delegate` 在已进入流水线（有 spec 且有 stage）但不是 `implement` 阶段 → 拒绝并点名当前阶段与要求阶段。
-  拒绝时**不调用原工具**（原 `execute` 0 次调用，由 TC-5103/TC-5104/TC-5105 的计数桩钉住）。
+  绑定的 mission **没有已批准的规格**（`mission.spec?.approvedAt` 缺失，**裸 mission 与读不出 `approvedAt`
+  的损坏记录都在内**）→ 拒绝并给出"先 `test_design_review` → `spec_approve`"；`team_delegate` 在已进入
+  流水线（有 stage）但不是 `implement` 阶段 → 拒绝并点名当前阶段与要求阶段。拒绝时**不调用原工具**
+  （原 `execute` 0 次调用，由 TC-5103/TC-5104/TC-5105/TC-5203/TC-5204/TC-5205 的计数桩钉住）。
 - **接线仍在唯一的包装器里（AC-003）**：`guardTool` 在调用原 `execute` 前先判定阶段准入，拒绝时与未授权
   会话一样**返回文本**；workspace 与会话绑定从**调用时的执行上下文**（`exec.agent.session.header.cwd` +
   会话绑定）读取，所以插件侧零改动、也不可能各自放宽。`ToolAuthorization.admission` 是可选的**追加**判定，
@@ -29,22 +30,72 @@
   "读不到"若放行，坏掉的 `mission.json` 就是静默绕过。`resolveForAgent` 把"未绑定"与"绑定了但记录解析
   不出来"都报成 `undefined`；后者由工具正文自己的 mission 解析拒绝（`team_delegate` 另有 §5.38.5 的
   fail-closed 文案）。
-- **作用面（诚实记录）**：第 3 条只在 mission **已提交规格**（`mission.spec` 存在）时生效。这是为守住
-  "既有用例全过"：`dsh-quality-gate` / `dsh-coverage-gate` / `dsh-deploy-gate` / `dsh-supply-chain-gate`
-  的用例直接 `MissionStore.create()` 一个没有 `spec_create` 的裸 mission 跑门禁，`dsh-role-guard` 的
-  `split-gate.test.ts` 则拥有"mission 没提交规格时由拆分准入（§5.38.5）决定派发"的规则与文案；字面按
-  "所有绑定 mission 都必须有 `approvedAt`"实现会让这些包出现 60+ 条失败（实测 20+16+10+15 条，均在
-  本刀文件边界之外）。真机故障的形状（规格已提交、46 分钟后才批准）完全落在生效面内。
+- **作用面（诚实记录）**：第一版把第 3 条限定为"`mission.spec` 已存在但未批准"（为守住既有夹具：5 个包
+  的用例直接 `MissionStore.create()` 一个没有 `spec_create` 的裸 mission 跑门禁/派单）。这条边界在同一个
+  未发布版本内被收紧为字面语义——"还没提交规格"不是豁免，"什么都没被批准"正是门禁不能运行的状态。
+  详见下一条。
 - **回归与证据（AC-004）**：新增 `packages/dsh-eng-core/test/stage-admission.test.ts`
-  （TC-5101..TC-5107 + 结构/边界断言，14 条用例）；`docs/ARCHITECTURE.md` §5.41 写明两张表、判定顺序、
-  接入方式、三段拒绝文案与作用面；**既有用例全部未改动**（`scripts/verify.sh --quiet` 全绿，
-  `scripts/standards-check.sh --quiet` 全绿）。
+  （TC-5101..TC-5107 + TC-5203..TC-5205 + 结构/边界断言，17 条用例）；`docs/ARCHITECTURE.md` §5.41
+  写明两张表、判定顺序、接入方式、三段拒绝文案与测试面。
+
+### 门禁 · 裸 mission 不是已批准的 mission：阶段准入收紧到字面语义（`dsh-eng-core` + 5 包夹具）
+
+上一刀留下的口子：判定条件是「`mission.spec` 已记录 **且** `approvedAt` 缺失才拒」，于是**从未
+`spec_create` 的裸 mission** 仍能跑 `quality_gate_run`、派 `team_delegate`、登记 `evidence_record`、
+走到部署与交付。可"还没提交规格"不等于"规格已批准"——它恰恰是"没有任何东西被批准"的状态。本刀把条件
+改成字面语义，并给被它暴露出来的既有夹具补上"写入并批准规格"这一步（**没有删除/跳过任何用例、
+没有改任何阈值**；唯一的断言改写是下表中 `dsh-role-guard` 非 implement 阶段的用例——它们要断言的那一层
+已被集中阶段表接管，见下）。
+
+- **判定（AC-001/AC-002）**：`resolveStageAdmission` 中"`mission.spec` 已记录"这个前置条件被删除——
+  绑定 mission 且 `mission.spec?.approvedAt` 缺失 → 拒绝（裸 mission、损坏记录同样）；只有**未绑定
+  mission** 放行；读取抛错仍 fail-closed。`IMPLEMENT_STAGE_TOOLS`（`team_delegate`）的
+  `mission.stage === 'implement'` 要求不变，两段拒绝文案仍分别点名「规格未批准」与「当前阶段不是 implement」。
+  进入判定时"已批准"蕴含"规格存在"，所以阶段规则里多余的 `spec` 前置条件一并删除（行为等价）。
+- **受影响的既有夹具（AC-003）**：七处夹具改为在建 mission 后调用 `store.update` 写入
+  `status: 'spec-approved'` + `spec.approvedAt`（与 `spec_approve` 落在记录上的形状一致）：
+
+  | 包 | 夹具 | 受影响的既有用例 |
+  |----|------|------------------|
+  | `dsh-quality-gate` | `test/budget.test.ts:bindMission`、`test/contract.test.ts:bindMission`、`test/observe.test.ts:bindMission`、`test/quality-gate.test.ts:bindMission` + 两处内联 `create` | 20 条（`budget_check` 3、`contract_check` 3、shadow/observe 9、`quality_gate_run` 与收尾门禁 5） |
+  | `dsh-coverage-gate` | `test/coverage-gate.test.ts:bindMission`、`test/mutation.test.ts:bindMission` | 16 条（`coverage_check` / `flaky_check` / `mutation_check`） |
+  | `dsh-supply-chain-gate` | `test/supply-chain-gate.test.ts:bindMission` | 10 条（`secret_scan` / `dependency_audit` / 状态查询） |
+  | `dsh-deploy-gate` | `test/deploy-gate.test.ts:deliveredMission` | 41 条（`deploy_plan` / `deploy_run` / `deploy_verify` / `deploy_rollback` / `deploy_status`） |
+  | `dsh-role-guard` | `test/split-gate.test.ts:missionAt`、`test/stage-delegations.test.ts:missionInImplement` | 15 条（拆分准入 13、委派台账 2） |
+  | `dsh-evidence-gate` | `test/evidence-gate.test.ts:seedMission`（两处内联 `create`+`bindSession` 改用它）、`mission_complete blocks without an approved specification` 与 `force can never bypass the gate, the spec or a stale gate` | 4 条（两条 standards 用例只换夹具；两条 `mission_complete` 用例改成"调用者绑定已批准 mission + 显式指向未批准 mission"） |
+  | `dsh-orchestrator` | `test/split-plan-tool.test.ts`（`split_plan` 的裸 mission 用例） | 1 条（改为断言阶段准入拒绝，标题同步） |
+
+  用例条数一处未减（改动前后逐文件 `test(` 计数一致；`dsh-eng-core` 的 `stage-admission.test.ts` 是
+  14 → 17，新增的 3 条就是下面的 TC-5203..TC-5205；`dsh-orchestrator` 的 `split-plan-tool.test.ts` 是
+  15 → 16，新增的那条钉住正文自己的 AC-oracle 拒绝）。
+- **`dsh-role-guard` 的两类处理（AC-003 的"二选一"）**：`implement` 阶段的拆分用例补规格后**断言一字未改**
+  （没有 plan 放行 / 已批准 plan 放行 / 摘要过期拒绝）。非 `implement` 阶段的用例（`spec-approve` /
+  `split` / `split-review`）改为断言**阶段准入的拒绝**：`team_delegate` 由 `guardTool` 包装，集中阶段表
+  先于插件正文判定，所以这些阶段到不了拆分准入（`先走 split` 文案不再出现）——这是收紧后的真实行为，
+  用例改为点名"只能在 implement 阶段运行"、当前阶段与 `isError === false`（门禁拒绝是返回文本，不是抛错）、
+  零子会话。拆分开关生效值的 5 条用例（服务优先 / 服务不可用回退 / 项目文件回退 / 真实装配）改成
+  `implement` + 一份**未审核的 plan**：开关开启→未审核 plan 拒绝、关闭→放行，这是开关仍能在拒绝里被
+  观察到的唯一状态，原有的回退留痕、"读不到不等于没开拆分"断言全部保留。
+- **`dsh-evidence-gate` / `dsh-orchestrator` 的处理**：交付清单那两条用例要验证的正是"规格未批准"这一项，
+  而第 3 条会在工具正文前就把它拒掉——所以把**调用者**（绑定已批准 mission，准入放行）与**目标**
+  （显式指向另一条未批准 mission）分开，断言原文一字未改；目标那条的证据与门禁经 `store` 直接写入
+  （工具路径正是被准入拒绝的那条），"其他项都在位、只差批准"的前提仍然成立。`dsh-orchestrator` 的裸
+  mission 用例改为断言第 3 条的拒绝（`需要先有已批准的规格`、`spec_approve`、`split/` 目录未创建），
+  并新增一条直接调用导出函数 `runSplitPlanTool` 的用例，保留正文自己的"还没有规格（没有 AC oracle）"分支。
+- **新增用例（AC-004）**：`stage-admission.test.ts` 新增 TC-5203（裸 mission 拒 `quality_gate_run`）、
+  TC-5204（拒 `team_delegate`，文案是「规格未批准」而非阶段）、TC-5205（拒 `evidence_record` 且证据账本
+  仍 0 行），三条都断言原 `execute` **0 次**；TC-5206（未绑定 mission 放行）由既有 TC-5106 覆盖，未复制。
+- **回归（实测）**：`bash scripts/verify.sh --quiet` → `all green.`（per-package build / type-check /
+  per-package tests / cross-package integration / tooling self-test / host API audit 六段全过），
+  `bash scripts/typecheck-all.sh` 与 `bash scripts/standards-check.sh --quiet` → `PASS — 无新增/恶化违规`。
+  7 个受影响包的测试全绿：`dsh-evidence-gate` 61/61、`dsh-orchestrator` 16/16。
 
 ### 使用者影响
 
 - **①：批准前跑不了门禁与派单**——规格提交后、批准前调用 `quality_gate_run` / `evidence_record` /
   `team_delegate` / 部署与交付等 17 个工具，会收到一段说明"先 `test_design_review` → `spec_approve`"的
-  拒绝文本，工具不会执行。
+  拒绝文本，工具不会执行。**裸 mission 同样被拒**：绑定了一个从未 `spec_create` 的 mission 的会话，
+  不再能跑门禁、登记证据或派单——"还没提交规格"不是"可以先跑"。
 - **②：批准后行为不变**——已批准规格的 mission、没有绑定 mission 的本地会话（API 嵌入 / 聊天 /
   `spec_create` 之前）行为与之前逐字一致；写操作仍由 spec-gate 独立拦截。
 - **③：`team_delegate` 多一道阶段门**——规格已批准且 mission 已进入流水线时，只有 `implement` 阶段允许派单；
