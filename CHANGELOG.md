@@ -1,5 +1,49 @@
 ## [未发布]
 
+### 修复 · doctor 误读 `im.unmappedWorkspace=local`：策略解析补第三种值、未知值显式记录；通道注册后清除陈旧的「未安装」缺陷（`dsh-suite-doctor`、`dsh-interaction-gate`）
+
+真机上 `suite_status` 与 `interaction_status` 对同一个工作区给出了相反的答案：前者报 **required 阻塞**
+`runtime.im-approval-workspace`，说 `im.unmappedWorkspace=refuse`、"每次审批都会被拒"；后者如实说"这个工作区
+不走 IM，审批交给宿主接缝"。根因在解析层：`packages/dsh-suite-doctor/src/probe.ts` 里的
+`parseWorkspaceMapping()` 只接受 `'refuse' | 'host-default'`，投影里真实的 `policy: 'local'`
+（profile `~/.dsh/profiles/tui/cordis.patch.yml` 的 `im.unmappedWorkspace: local`）被**静默丢弃**成 `undefined`，
+随后 `im-approval-workspace.ts` 的 `mapping.policy ?? 'refuse'` 就把它当成默认的 `refuse`——一次"读不懂"
+变成了一个"必需失败"，而工作区的审批根本没打算发 IM 卡片。
+
+- **策略表与运行时同源（AC-001）**：投影解析从 `probe.ts` 拆到 `packages/dsh-suite-doctor/src/workspace-mapping-probe.ts`
+  （`probe.ts` 是远超结构规范上限的文件，拆分让解析规则单独可读，也让用例能直接对准它）：
+  `WORKSPACE_MAPPING_POLICIES = ['refuse', 'host-default', 'local']` 是运行时的镜像，事实类型来自
+  `im-approval-contract.ts` 的 `WorkspaceMappingFact['policy']`（`local` 本来就在类型里，漏的只是解析）。
+  `local` 不再被丢弃；`host-default` 仍是**建议**、`refuse` 仍是必需失败。
+- **未知值不再静默（AC-001/AC-002）**：`policy` 存在但不在表里（例如 `"whatever"`）时，事实里仍然**没有**
+  policy（未命中的工作区照旧按 `refuse` 判定，fail closed），但会往 `problems` 里记一条
+  `im.unmappedWorkspace 报告了本 doctor 不认识的值 …：按缺失处理，未映射工作区仍按 refuse 判定——doctor 与
+  运行时的策略表不同步，请升级 dsh-suite-doctor`，并通过检查文案的「映射配置问题」段落可见。**缺字段**
+  （更老的服务）与**未知值**是两种事实：前者按文档默认判定、不记问题。负面约束保持：`policy` 缺失不会被
+  当成 `local` 放行。
+- **陈旧的「chatInteraction 未安装」缺陷（AC-003）**：`im.channel=auto` 且本插件先 apply 时，启动探测会记一条
+  `IM 通道不可用（…）：chat-interaction 未安装…`；服务随后 provide、通道注册成功，这条记录却**永远留着**，
+  于是 `suite_status` 的 `runtime.interaction-problems` 一直是 `partial`，`interaction_status` 的「通道缺陷」
+  也一边说"未安装"、一边显示 `phase=registered`。修法：**注册成功时清除**被取代的记录（`InteractionRegistry`
+  新增 `clearProblems(match)`，`im-binding.ts` 的 `attach()` 在注册成功后清掉 `IM 通道不可用（` /
+  `IM 通道注册被拒绝：` 两类）。选"清除"而不是"标注已恢复"的理由：这张表是**实时缺陷清单**（两个面都直接渲染它），
+  一条已经不成立的话留在里面就是这次的矛盾本身；时间线不丢——插件日志里那条记录仍在。清除同时从去重缓存里
+  删除被清掉的串，**再次发生**的同一故障会重新被记录（否则第二次故障会被"已经记过了"吞掉）。
+  实现上把"有界缺陷清单"与"注册成功取代哪些记录"各拆成一个小文件（`src/problems.ts`、`src/im-problems.ts`）：
+  `channels.ts` / `im-binding.ts` 都已经踩在结构规范的文件行数基线（棘轮）上，任何净增长都会让
+  `standards-check.sh` 报恶化——拆出去同时满足了"一个文件只讲一件事"。
+- **回归（AC-004）**：`dsh-suite-doctor/test/im-approval-workspace.test.ts` 新增 5 条端到端用例（TC-5301
+  `local ⇒ ok`、TC-5303 `refuse ⇒ missing/required`、TC-5304 `policy 缺失 ⇒ 仍按 refuse 报 missing`、
+  TC-5305 `host-default ⇒ 不是 missing`，外加一条未知值 `"whatever" ⇒ 仍按 refuse + 映射配置问题里有一条`），
+  断言走的是真探针（`suite_status` → `im(workspace)` → `parseWorkspaceMapping` → 检查），而不是直接构造事实；
+  `dsh-interaction-gate/test/im-reactive.test.ts` 新增 2 条序列用例（TC-5302 缺失→注册后缺陷消失、
+  失败→成功→再失败仍被记录）。既有用例一条未删、断言未放宽（`chat-channel.test.ts` 里"服务始终缺失时
+  problems() 必须写明原因"照旧成立——清除只发生在注册成功这一条路径上）。**反向验证**：把编译产物分别改回
+  旧行为（丢弃 `local` / 不记未知值 / 不清缺陷）后，TC-5301、未知值用例与两条序列用例各自失败，改回后全绿。
+- **文档**：`docs/ARCHITECTURE.md` §5.18 增加两条——「doctor 的策略解析必须与运行时同源，未知值必须显式记录」
+  与「`problems()` 是实时清单，不是历史」，写明这次的失败模式与"清除 vs 标注"的选择理由。
+- **验证**：`bash scripts/verify.sh --quiet`、`bash scripts/standards-check.sh --quiet` 全绿（命令与输出见交付报告）。
+
 ### 门禁 · 规格批准前不能跑门禁/登记证据/派单/交付：阶段准入表（`dsh-eng-core`）
 
 上一刀（0.9.5）只把**写操作**锁在已批准的规格上。不写仓库文件的工具此前没有任何前置条件，于是真机出现了

@@ -468,3 +468,73 @@ test('IM 通道（惰性兜底）：apiVersion=0 的服务不会被兜底注册'
     assert.equal(registry.im().registered, false, '版本不满足时不得兜底注册')
     assert.ok(status.includes('phase=absent') || status.includes('phase=waiting'), status)
 })
+
+test('TC-5302 IM 通道（陈旧缺陷）：先缺失（problems 记"未安装"）→ 服务出现并注册 → 该缺陷不再出现在 problems()', async () => {
+    const cwd = tempWorkspace('interaction-chat-stale-')
+    const { fake, registry } = assemble(cwd, {})
+    // The ordering-bug start: our apply ran first, so there is no IM channel and
+    // that fact is recorded. Until now it stayed there FOREVER: the doctor read
+    // it as `runtime.interaction-problems` (partial) and `interaction_status`
+    // printed it as 「通道缺陷」 while the channel was registered — two surfaces
+    // of one process contradicting each other.
+    assert.ok(
+        registry.problems().some((problem: string) => problem.includes('未安装')),
+        `absent 时 problems() 必须记下来：${JSON.stringify(registry.problems())}`,
+    )
+    const staleProblems = registry.problems().filter((problem: string) => problem.startsWith('IM 通道不可用（'))
+    assert.equal(staleProblems.length, 1, JSON.stringify(registry.problems()))
+
+    const chat = makeChat()
+    provide(fake, 'chatInteraction', chat.layer)
+    await waitFor(() => registry.im().phase === 'registered', '服务出现后必须注册 chat-interaction')
+    assert.equal(registry.im().registered, true)
+    assert.deepEqual(
+        registry.problems().filter((problem: string) => problem.includes('IM 通道不可用') || problem.includes('未安装')),
+        [],
+        `注册成功后不得保留被取代的通道缺陷：${JSON.stringify(registry.problems())}`,
+    )
+
+    // The live surfaces agree now: no 「通道缺陷」 line and no "未安装" claim.
+    const status = runText(await fake.runTool('interaction_status', {}))
+    assert.ok(status.includes('phase=registered'), status)
+    assert.equal(status.includes('chatInteraction 未安装'), false, status)
+    assert.equal(status.includes('通道缺陷（最近）'), false, status)
+
+    // History is NOT rewritten: the plugin log keeps the timeline (the defect was
+    // real when it was recorded, it is simply not true any more).
+    const log = fs.readFileSync(path.join(cwd, LOG), 'utf8')
+    assert.ok(log.includes('未安装'), `日志仍保留时间线：\n${log}`)
+})
+
+test('IM 通道（陈旧缺陷）：失败 → 成功 → 再次失败，第二条缺陷必须重新被记录（清除不能吞掉后续失败）', async () => {
+    const cwd = tempWorkspace('interaction-chat-stale-again-')
+    const { fake, registry } = assemble(cwd, {
+        im: { channel: 'required', requiredWaitMs: 20 },
+        preferredChannels: ['chat-interaction'],
+    })
+    await waitFor(() => registry.im().phase === 'refused', '窗口结束后应拒绝')
+    const firstFailure = registry.problems().filter((problem: string) => problem.startsWith('IM 通道不可用（'))
+    assert.equal(firstFailure.length, 2, `初始缺失 + 窗口拒绝两条都要在：${JSON.stringify(registry.problems())}`)
+    assert.ok(firstFailure.some((problem: string) => problem.includes('等待窗口')), JSON.stringify(firstFailure))
+
+    // (1) The refusal is superseded by a real registration…
+    const chat = makeChat()
+    const remove = provide(fake, 'chatInteraction', chat.layer)
+    await waitFor(() => registry.im().phase === 'registered', '迟到出现必须注册')
+    assert.deepEqual(
+        registry.problems().filter((problem: string) => problem.startsWith('IM 通道不可用（')),
+        [],
+        JSON.stringify(registry.problems()),
+    )
+
+    // (2) …then the provider goes away again: the SAME kind of failure must be
+    // recordable again. Clearing a line must also forget it in the dedupe cache,
+    // otherwise the second failure would be silently dropped and the doctor
+    // would report a healthy process with no IM channel.
+    remove()
+    await waitFor(() => registry.im().phase === 'refused', '注册后消失必须重新拒绝')
+    assert.ok(
+        registry.problems().some((problem: string) => problem.startsWith('IM 通道不可用（')),
+        `再次失败必须重新出现在 problems()：${JSON.stringify(registry.problems())}`,
+    )
+})

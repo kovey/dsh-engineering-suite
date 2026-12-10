@@ -331,3 +331,80 @@ test('TC-994 未命中 + local + only：矛盾，必需项失败并给出三条�
     assert.match(check?.fix ?? '', /im\.approvals/, '第二条出路：给这个工作区补一条映射')
     assert.match(check?.fix ?? '', /refuse/, '第三条出路：改成显式拒绝')
 })
+
+/**
+ * The policy the gate reported for THIS workspace, carried through the REAL
+ * probe (`suite_status` → `im(workspace)` → `parseWorkspaceMapping` → the
+ * required check).
+ *
+ * This is the layer the bug lived in: `parseWorkspaceMapping` accepted only
+ * `refuse`/`host-default`, so a report saying `local` reached the check as
+ * `undefined` and `mapping.policy ?? 'refuse'` turned "this workspace does not
+ * use IM" into "every approval here is refused". The check-level tests above
+ * cannot see that: they hand the fact over already parsed.
+ * @param policy - the raw `policy` field to report; `undefined` = omit it.
+ * @returns the check the report carries, when it carries one.
+ */
+async function probedCheckFor(policy: unknown): Promise<Record<string, any> | undefined> {
+    const cwd = tempWorkspace('suite-doctor-ws-policy-')
+    const mapping: Record<string, unknown> = { configured: true, declared: 1, usable: 1, workspace: cwd, resolved: cwd }
+    if (policy !== undefined) mapping['policy'] = policy
+    const fake = host(
+        cwd,
+        mappingService(mapping, {
+            mode: 'auto',
+            phase: 'registered',
+            registered: true,
+            approvalVia: 'fallback',
+            approvalChatId: APPROVAL_CHAT,
+            p2pOnly: false,
+            approvers: { hostCount: 2, inline: 2 },
+        }),
+    )
+    const run = await fake.runTool('suite_status', { json: true })
+    return jsonCheckOf(run, IM_APPROVAL_WORKSPACE_CHECK_ID)
+}
+
+test('TC-5301 端到端：投影里 policy=local ⇒ 必需项 ok，文案与 interaction_status 一致（不再误报 refuse）', async () => {
+    const check = await probedCheckFor('local')
+    assert.notEqual(check, undefined, 'local 必须被解析出来，而不是当成"没报告策略"')
+    assert.equal(check?.state, 'ok', `local 是写下来的策略，不是缺失：${JSON.stringify(check)}`)
+    assert.equal(check?.severity, 'required')
+    assert.match(check?.label ?? '', /local：走本地审批/)
+    assert.match(check?.detail ?? '', /不走 IM/, '文案必须与 interaction_status 一致：这个工作区不走 IM')
+    assert.match(check?.detail ?? '', /宿主接缝|TUI/, '必须说清审批交给了谁')
+})
+
+test('TC-5303 端到端：投影里 policy=refuse ⇒ 必需项失败（未命中就拒绝，这才是要报的）', async () => {
+    const check = await probedCheckFor('refuse')
+    assert.equal(check?.state, 'missing')
+    assert.equal(check?.severity, 'required')
+    assert.match(check?.detail ?? '', /refused:no-workspace-mapping/)
+})
+
+test('TC-5304 端到端：投影里没有 policy 字段 ⇒ 仍按 refuse 报 missing（缺失不放行）', async () => {
+    const check = await probedCheckFor(undefined)
+    assert.equal(check?.state, 'missing', '读不到策略 ≠ 未映射就不走 IM：缺失必须 fail closed')
+    assert.equal(check?.severity, 'required')
+    assert.match(check?.label ?? '', /未命中 → refuse/)
+})
+
+test('TC-5305 端到端：投影里 policy=host-default ⇒ 不是 missing（写下来的策略不该阻断）', async () => {
+    const check = await probedCheckFor('host-default')
+    assert.notEqual(check?.state, 'missing', JSON.stringify(check))
+    assert.equal(check?.state, 'partial')
+    assert.equal(check?.severity, 'recommended')
+    assert.match(check?.label ?? '', /host-default/)
+})
+
+test('附加用例：未知策略（"whatever"）⇒ 仍按 refuse 判定，并在映射配置问题里显式记一条', async () => {
+    const check = await probedCheckFor('whatever')
+    assert.equal(check?.state, 'missing', '未知值不是 local：不能因为读不懂就当成"不走 IM"放行')
+    assert.equal(check?.severity, 'required')
+    assert.match(check?.detail ?? '', /refused:no-workspace-mapping/, '未知值仍按 refuse 判定')
+    // The silent-drop behaviour is what this case exists to prevent: the fact
+    // that this doctor does not know the value must be VISIBLE, not inferred.
+    assert.match(check?.detail ?? '', /映射配置问题：/, '未知值必须作为映射配置问题出现在检查里')
+    assert.match(check?.detail ?? '', /不认识的值 "whatever"/, '要点名是哪个值')
+    assert.match(check?.detail ?? '', /按缺失处理/, '要说明这个值的待遇（与"没报告"同级，而不是放行）')
+})

@@ -55,6 +55,7 @@ import {
     type ChatProbe,
 } from './chat-channel.js'
 import { DEFAULT_IM_REQUIRED_WAIT_MS, type ApprovalVia } from './config.js'
+import { forgetSupersededImProblems } from './im-problems.js'
 
 /** The slice of the plugin logger this module needs. */
 export interface ImBindingLogger {
@@ -395,11 +396,10 @@ export function installImChannel(host: ImInjectionHost, options: ImBindingOption
         phase = 'registered'
         reason = `chat-interaction api v${probe.apiVersion} 可用`
         clearWindow()
-        if (wasRefused) {
-            // A late arrival clears the refusal: state the recovery next to the
-            // refusal it supersedes, so `problems()` is readable as a timeline.
-            note(`IM 通道已恢复：chatInteraction api v${probe.apiVersion} 已在迟到出现后注册（im.channel=required 的拒绝已清除）`)
-        }
+        // The channel IS registered now, so the earlier "IM 通道不可用…" lines are
+        // superseded: the live defect list reads as a failure next to a registered
+        // channel, which is exactly the contradiction this fix is about.
+        forgetSupersededImProblems({ registry, reported, logger, apiVersion: probe.apiVersion, wasRefused })
         publish()
         logTransition()
     }

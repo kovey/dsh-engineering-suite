@@ -38,6 +38,7 @@ import {
     type HostApproverFact,
     type WorkspaceMappingFact,
 } from './im-approval.js'
+import { parseWorkspaceMapping } from './workspace-mapping-probe.js'
 import {
     PHASES,
     mandateState,
@@ -610,75 +611,6 @@ function parseImApproval(value: unknown): { report?: ImApprovalReport; problem?:
 }
 
 /**
- * Parse the workspace-mapping projection (`im(workspace).workspaceMapping`).
- *
- * Structural, field by field, and deliberately strict about the two spellings
- * that matter: `policy` must be one of the two documented values (anything else
- * is dropped rather than guessed), and a `matched` object without a usable
- * `workspace` key is treated as no match at all — "an entry matched, I just
- * cannot say which" would be a claim the report cannot support.
- * @param value - the raw field.
- * @returns the fact, or `undefined` when the field is absent/unusable.
- */
-function parseWorkspaceMapping(value: unknown): WorkspaceMappingFact | undefined {
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
-    const record = value as Record<string, unknown>
-    const count = (key: string): number | undefined =>
-        typeof record[key] === 'number' && Number.isFinite(record[key] as number) ? (record[key] as number) : undefined
-    const text = (key: string): string | undefined => (typeof record[key] === 'string' ? (record[key] as string) : undefined)
-    const policy = record['policy'] === 'refuse' || record['policy'] === 'host-default' ? (record['policy'] as 'refuse' | 'host-default') : undefined
-    const entry = (raw: unknown): { index?: number; workspace?: string; chatId?: string } | undefined => {
-        if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
-        const candidate = raw as Record<string, unknown>
-        const workspace = typeof candidate['workspace'] === 'string' ? candidate['workspace'] : undefined
-        if (workspace === undefined) return undefined
-        return {
-            workspace,
-            ...(typeof candidate['index'] === 'number' && Number.isFinite(candidate['index'] as number) ? { index: candidate['index'] as number } : {}),
-            ...(typeof candidate['chatId'] === 'string' ? { chatId: candidate['chatId'] as string } : {}),
-        }
-    }
-    const matchedRaw = record['matched']
-    let matched: WorkspaceMappingFact['matched']
-    if (typeof matchedRaw === 'object' && matchedRaw !== null && !Array.isArray(matchedRaw)) {
-        const found = entry(matchedRaw)
-        if (found !== undefined) {
-            const raw = matchedRaw as Record<string, unknown>
-            matched = {
-                ...found,
-                ...(typeof raw['approvers'] === 'number' && Number.isFinite(raw['approvers'] as number) ? { approvers: raw['approvers'] as number } : {}),
-                ...(typeof raw['approversFallback'] === 'boolean' ? { approversFallback: raw['approversFallback'] as boolean } : {}),
-            }
-        }
-    }
-    const conflictRaw = record['conflict']
-    let conflict: WorkspaceMappingFact['conflict']
-    if (typeof conflictRaw === 'object' && conflictRaw !== null && !Array.isArray(conflictRaw)) {
-        const candidatesRaw = (conflictRaw as Record<string, unknown>)['candidates']
-        if (Array.isArray(candidatesRaw)) {
-            const candidates = candidatesRaw.map(entry).filter((candidate): candidate is { index?: number; workspace: string; chatId?: string } => candidate !== undefined)
-            conflict = { candidates }
-        }
-    }
-    const problems = Array.isArray(record['problems']) ? record['problems'].filter((item): item is string => typeof item === 'string') : undefined
-    const configured = typeof record['configured'] === 'boolean' ? record['configured'] : undefined
-    const workspace = text('workspace')
-    if (configured === undefined && matched === undefined && conflict === undefined) return undefined
-    return {
-        ...(configured === undefined ? {} : { configured }),
-        ...(count('declared') === undefined ? {} : { declared: count('declared') }),
-        ...(count('usable') === undefined ? {} : { usable: count('usable') }),
-        ...(policy === undefined ? {} : { policy }),
-        ...(workspace === undefined ? {} : { workspace }),
-        ...(text('resolved') === undefined ? {} : { resolved: text('resolved') }),
-        ...(text('realpathProblem') === undefined ? {} : { realpathProblem: text('realpathProblem') }),
-        ...(matched === undefined ? {} : { matched }),
-        ...(conflict === undefined ? {} : { conflict }),
-        ...(problems === undefined ? {} : { problems }),
-    }
-}
-
-/**
  * The host-side approver facts from the gate's `im()` report.
  *
  * Structural and all-optional on purpose: `hostCount` is the fact the check
@@ -825,26 +757,7 @@ export async function probeInteraction(ctx: ProbeContext, timeoutMs: number, now
             '部署/升级一个暴露 attentions() 的 interaction 服务（dsh-interaction-gate）后重启会话：' +
             '"没有待处理的提问"和"读不到"不是一回事，这条不能当成"没事"'
     } else {
-        const read = await readAccessor(record, attentionAccessor, timeoutMs)
-        if (read.problem !== undefined) {
-            out.attentionsProblem = `interaction.${attentionAccessor}() 失败：${read.problem}`
-            out.attentionsFix = `恢复 interaction.${attentionAccessor}()（服务自己的日志里有原始错误）后重新 suite_status`
-        } else {
-            const parsed = parseAttentions(read.value, now)
-            if (parsed.attentions === undefined) {
-                out.attentionsProblem = `interaction.${attentionAccessor}(): ${parsed.problem ?? '无法解析注意力队列'}`
-                out.attentionsFix = `修好 interaction.${attentionAccessor}() 的返回（应为提问数组）后重新 suite_status`
-            } else if (parsed.attentions.length > 0) {
-                out.attentions = parsed.attentions
-            } else if (out.observedLedgers !== undefined && out.observedLedgers.length > 0) {
-                out.attentions = []
-            } else {
-                out.attentionsProblem =
-                    `interaction.${attentionAccessor}() 返回空列表，而本进程还没有观察到任何交互台账：` +
-                    `"[]"在这里**不等于"没有人在等回答"**（${attentionAccessor}() 只读它见过的台账）`
-                out.attentionsFix = '先在本工作区跑一次 interaction_status（或任何会碰到台账的交互工具），让本进程观察到台账后重新 suite_status'
-            }
-        }
+        await fillAttentionQueue(out, record, attentionAccessor, now, timeoutMs)
     }
 
     // `problems()` is the service's own defect log (a channel that failed to
@@ -862,14 +775,87 @@ export async function probeInteraction(ctx: ProbeContext, timeoutMs: number, now
     return out
 }
 
+/**
+ * Fill the attention queue: the operator's first question ("does anything need
+ * me NOW?").
+ *
+ * Same empty-list rule as `pending()`: `[]` from a service that has not read
+ * this workspace's ledger yet is NOT "nothing needs you", so that case is
+ * `unknown` with the reason, never a quiet empty list.
+ * @param out - the probe being filled (mutated).
+ * @param record - the `interaction` service, structurally.
+ * @param accessor - the attention accessor the service exposes.
+ * @param now - the clock the ages are computed against.
+ * @param timeoutMs - how long one accessor call may take.
+ */
+async function fillAttentionQueue(
+    out: InteractionProbe,
+    record: Record<string, unknown>,
+    accessor: string,
+    now: number,
+    timeoutMs: number,
+): Promise<void> {
+    const read = await readAccessor(record, accessor, timeoutMs)
+    if (read.problem !== undefined) {
+        out.attentionsProblem = `interaction.${accessor}() 失败：${read.problem}`
+        out.attentionsFix = `恢复 interaction.${accessor}()（服务自己的日志里有原始错误）后重新 suite_status`
+        return
+    }
+    const parsed = parseAttentions(read.value, now)
+    if (parsed.attentions === undefined) {
+        out.attentionsProblem = `interaction.${accessor}(): ${parsed.problem ?? '无法解析注意力队列'}`
+        out.attentionsFix = `修好 interaction.${accessor}() 的返回（应为提问数组）后重新 suite_status`
+        return
+    }
+    if (parsed.attentions.length > 0) {
+        out.attentions = parsed.attentions
+        return
+    }
+    if (out.observedLedgers !== undefined && out.observedLedgers.length > 0) {
+        out.attentions = []
+        return
+    }
+    out.attentionsProblem =
+        `interaction.${accessor}() 返回空列表，而本进程还没有观察到任何交互台账：` +
+        `"[]"在这里**不等于"没有人在等回答"**（${accessor}() 只读它见过的台账）`
+    out.attentionsFix = '先在本工作区跑一次 interaction_status（或任何会碰到台账的交互工具），让本进程观察到台账后重新 suite_status'
+}
+
 /** The mission fact, as the store reports it (never a hand-read `mission.json`). */
 export type MissionFacts = NonNullable<DoctorRuntimeFacts['mission']>
+
+/**
+ * The recorded authorisation, as the report states it (never judged here).
+ *
+ * A `legacy` approval (no mandate record) is stated as such, never as a defect;
+ * `stale` is about the policy VERSION the approval was taken under, recomputed
+ * against the current trust root.
+ * @param store - the mission store (for the layout root the policy is read from).
+ * @param mandate - what `mandateState()` reported for the mission.
+ * @param cwd - the workspace the report is about.
+ * @returns the fact, or `undefined` when nothing was recorded.
+ */
+function mandateFactOf(
+    store: MissionStore,
+    mandate: ReturnType<typeof mandateState>,
+    cwd: string,
+): MissionFacts['mandate'] {
+    if (mandate.kind !== 'present' && mandate.kind !== 'legacy') return undefined
+    const stale =
+        mandate.kind === 'present' && mandate.mandate.policyVersion !== policyVersion(cwd, { rootDir: store.layout.rootDir })
+    return {
+        strength: mandate.mandate.strength,
+        policyVersion: mandate.mandate.policyVersion,
+        stale,
+        ...(mandate.mandate.withdrawn === undefined ? {} : { withdrawnBy: mandate.mandate.withdrawn.by }),
+    }
+}
 
 function missionFactsOf(store: MissionStore, id: string, cwd: string): MissionFacts | undefined {
     const record = store.read(id)
     if (record === undefined) return undefined
     const gate = store.lastGate(record.id)
-    const mandate = mandateState(record)
+    const mandate = mandateFactOf(store, mandateState(record), cwd)
     return {
         id: record.id,
         title: record.title,
@@ -877,20 +863,7 @@ function missionFactsOf(store: MissionStore, id: string, cwd: string): MissionFa
         ...(record.stage === undefined ? {} : { stage: record.stage }),
         blocked: record.status === 'blocked',
         specApproved: record.spec?.approvedAt !== undefined,
-        // The recorded authorisation is a FACT about the mission: a `legacy`
-        // approval (no mandate record) is stated as such, never as a defect.
-        ...(mandate.kind === 'present' || mandate.kind === 'legacy'
-            ? {
-                  mandate: {
-                      strength: mandate.mandate.strength,
-                      policyVersion: mandate.mandate.policyVersion,
-                      stale:
-                          mandate.kind === 'present' &&
-                          mandate.mandate.policyVersion !== policyVersion(cwd, { rootDir: store.layout.rootDir }),
-                      ...(mandate.mandate.withdrawn === undefined ? {} : { withdrawnBy: mandate.mandate.withdrawn.by }),
-                  },
-              }
-            : {}),
+        ...(mandate === undefined ? {} : { mandate }),
         ...(gate === undefined
             ? {}
             : { lastGate: { id: gate.id, state: gate.state, source: gate.source, reason: gate.reason, checkedAt: gate.checkedAt } }),

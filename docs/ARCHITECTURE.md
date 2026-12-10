@@ -930,6 +930,12 @@ open + search 中位 **14.1 ms**，而把 chunks / postings 整份物化一遍�
   并把 IM 的答案映射回同一个 token——**一次回答只能消费一次**，重放的点击/重复回答得到 `unknown-token`；
 - **失败关闭**：`timeout` / `aborted` / `send-failed` / `channel-unsupported` / `internal` 全部映射为本套件的
   `timeout`/`cancelled`/`refused:<原因>` 并写入台账；超时**不是同意**，任何门禁都读不到"允许"；
+- **`problems()` 是实时清单，不是历史**：它同时被 `interaction_status` 的「通道缺陷」和 `suite_status` 的
+  `runtime.interaction-problems` 读取，所以通道**注册成功**时必须清掉已被取代的"IM 通道不可用…"记录（典型场景：
+  本插件先 apply、`chatInteraction` 之后才 provide，启动时那一条"未安装"会永远留着）——否则同一进程里
+  "IM 通道不可用"与 `phase=registered` 并存，`suite_status` 把一条已经不成立的缺陷报成 `partial`。
+  时间线不丢：`note()` 同时写插件日志，日志里那条"未安装"仍在；清除时一并忘掉去重缓存，**再次发生**的同一故障
+  会被重新记录（否则第二次故障会被"已经记过了"吞掉，问题清单反而漏报）；
 - 出站文本仍走既有脱敏（与宿主规则取并集）。
 
 **审批目标必须显式，`p2pChat` 绝不能当审批目标（P0）**：不传 `chatId` 时 IM 插件用 `p2pChat || activeChat` 解析目标，
@@ -1049,6 +1055,17 @@ unavailable`。所以本插件在 `approvalVia != off` 时用 **`{ prepend: true
   （点名 `im.approvals`、一条具体条目、以及另外两条出路：`host-default` 或 `approvalVia: off`）；歧义同为必需失败；
   `host-default` 是**建议项**（写下来的策略不是遗漏）。映射未启用、`approvalVia=off`、或服务不报告映射时
   **不产出该项**：默认部署不该被唠叨，"读不到"也不能被写成某个状态。
+- **doctor 的策略解析必须与运行时同源，未知值必须显式记录**：`suite_status` 的必需项
+  `runtime.im-approval-workspace` 读的是服务报告的 `workspaceMapping.policy`，它的合法值必须与
+  `im.unmappedWorkspace` 的**运行时**表逐字一致（`refuse` / `host-default` / `local`）。doctor 只按结构读服务、
+  不能 import 运行时（老版本服务的兼容要求），所以这张表在 `packages/dsh-suite-doctor/src/workspace-mapping-probe.ts`
+  里是一份**镜像**（`probe.ts` 只负责把服务报告交给它）——镜像漏一个值就是一次无声的误判，真机发生过：`local` 被解析成 `undefined`，
+  `im-approval-workspace.ts` 的 `mapping.policy ?? 'refuse'` 于是把一个"根本不发 IM 卡片"的工作区报成
+  **必需失败**（"每次审批都会被拒"），与同一进程里 `interaction_status` 的"这个工作区不走 IM，审批交给宿主接缝"
+  自相矛盾。规则因此有两条：① 合法策略值只能按运行时的表来，新增策略必须同时改这两处（用例钉住三种值）；
+  ② **读不懂的值不许静默丢弃**：未知值按"缺失"处理（未命中的工作区仍按 `refuse` 判定，fail closed），同时
+  必须记进映射配置问题并出现在检查文案里——否则"doctor 落后于运行时"会退化成一次没人看见的误判。
+  缺 `policy` 字段（更老的服务）与未知值是两种事实：前者按文档默认值判定、不记问题；后者必须留痕。
 - **诚实的边界**：映射的粒度是**工作区目录**，表达不了"同一个仓库的两个分支用不同会话"（分支不是目录）——
   那需要项目侧配置，而项目侧配置正是这里拒绝的（见 `docs/KNOWN-LIMITS.md`）。另外 `**` 不做 realpath：
   模式没有真实路径，符号链接写在**模式前缀**里不会被解析（写在普通路径条目里会）。

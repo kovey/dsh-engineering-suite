@@ -35,6 +35,7 @@ import { randomBytes } from 'node:crypto'
 import type { Attention, AttentionSource } from './attention.js'
 import type { ApprovalVia } from './config.js'
 import { readLedger, summarizeLedger } from './ledger.js'
+import { createProblemLog } from './problems.js'
 import type { WorkspaceMappingReport } from './workspace-mapping.js'
 import { safeImTarget, type ImAskTarget, type ImTarget } from './im-target.js'
 
@@ -582,6 +583,19 @@ export interface InteractionRegistry {
     withdrawQuestion(questionId: string, reason: string): boolean
     /** Channel defects observed so far (bounded), for the doctor. */
     problems(): string[]
+    /**
+     * Forget the defects a LATER fact has resolved; returns the removed entries.
+     *
+     * `problems()` is a LIVE defect list — it feeds `interaction_status`'s
+     * 「通道缺陷」 and the doctor's `runtime.interaction-problems`, so a line that
+     * says "no IM channel" next to a registered `chat-interaction` channel is a
+     * contradiction, not history. The plugin log keeps the timeline (`note()`
+     * writes there too); this only removes what is no longer true. The removed
+     * strings are returned so the caller can also forget its dedupe cache — a
+     * failure that RECURS must be recordable again.
+     * @param match - which entries are superseded.
+     */
+    clearProblems(match: (problem: string) => boolean): string[]
     /** The ONE configured IM conversation, or `undefined` (see {@link ImTarget}). */
     imTarget(): ImTarget | undefined
     /**
@@ -616,8 +630,6 @@ interface Pending {
      */
     early: AwaitResult | undefined
 }
-
-const MAX_PROBLEMS = 20
 
 /**
  * How many times one wait may be re-issued after a wrong-token/invalid answer.
@@ -683,19 +695,14 @@ export function createInteractionRegistry(options: {
     const now = options.now ?? ((): number => Date.now())
     const channels = new Map<string, InteractionChannel>()
     const pending = new Map<string, Pending>()
-    const problems: string[] = []
+    const problemLog = createProblemLog(options.logger)
+    const note = (message: string): void => problemLog.note(message)
     let dropped = 0
 
     // The IM channel's verdict starts as "not probed yet" rather than as an
     // absence: a doctor that runs before/without the probe still states that
     // fact, and the plugin replaces it in `apply`.
     let imReport: ImChannelReport = { mode: 'auto', phase: 'absent', registered: false, reason: '尚未探测：插件还没有执行 IM 通道探测' }
-
-    const note = (message: string): void => {
-        problems.push(message)
-        if (problems.length > MAX_PROBLEMS) problems.shift()
-        options.logger?.warn(message)
-    }
 
     const inspect = (channel: InteractionChannel): { name: string } => {
         if (typeof channel !== 'object' || channel === null) {
@@ -1130,9 +1137,9 @@ export function createInteractionRegistry(options: {
             return changed
         },
 
-        problems(): string[] {
-            return [...problems]
-        },
+        problems: () => problemLog.list(),
+
+        clearProblems: (match) => problemLog.clear(match),
 
         imTarget: () => safeImTarget(options.imTarget, note),
 
