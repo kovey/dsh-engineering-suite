@@ -1,30 +1,43 @@
 /**
  * The one wrapper every tool registration goes through: an unauthorized chat
- * session may only read the knowledge base.
+ * session may only read the knowledge base, and no gate, evidence, delivery or
+ * delegation tool may run before the specification is approved.
  *
- * The wrapper answers exactly one question — "may this call run at all?" — and
- * nothing else. It resolves the authorization BEFORE delegating, and when the
- * answer is `unauthorized` and the tool is not on {@link CHAT_READONLY_TOOLS} it
- * returns a refusal TEXT WITHOUT CALLING the original `execute`: a gate that
+ * The wrapper answers one question — "may this call run at all?" — and nothing
+ * else. It resolves both preconditions BEFORE delegating, and a refusal is
+ * returned as a TEXT WITHOUT CALLING the original `execute`: a gate that
  * returned "not allowed" from inside its own body would already have read
  * configuration, written ledgers or spawned a command. The refusal is a return
  * value, not an exception, so the model sees the sentence and the next step in
  * the tool result the host renders.
  *
- * Everything else is transparent on purpose: `authorized`, `unrestricted` and
- * `no-target` call the original `execute` with the same arguments and return its
- * value unchanged — the same promise, the same synchronous throw, the same
- * `this`. A wrapper that turned a synchronous throw into a rejected promise
- * would change every existing tool's error semantics.
+ * Two preconditions, in order:
+ *  1. chat authorization (see `authorization.ts`) — an unauthorized chat may
+ *     only read the knowledge base;
+ *  2. stage admission (see `stage-admission.ts`) — the 17 tools that need an
+ *     approved specification, plus the implement-stage rule for `team_delegate`.
  *
- * The whitelist lives HERE and only here. A plugin that kept its own list could
- * widen it without anyone noticing; plugins pass their registered name and
- * nothing else.
+ * Both are evaluated HERE, in the ONE wrapper, so every registration site gets
+ * them without changing a plugin: the phase table is centralized by
+ * construction (a registration that bypassed the wrapper would be the only way
+ * to skip it).
+ *
+ * Everything else is transparent on purpose: allowed calls run the original
+ * `execute` with the same arguments and return its value unchanged — the same
+ * promise, the same synchronous throw, the same `this`. A wrapper that turned a
+ * synchronous throw into a rejected promise would change every existing tool's
+ * error semantics.
+ *
+ * The whitelist and the admission table live HERE and only here. A plugin that
+ * kept its own list could widen it without anyone noticing; plugins pass their
+ * registered name and nothing else.
  *
  * @module dsh-eng-core/tool-guard
  */
 
 import type { ChatAuthorization } from './authorization.js'
+import type { AgentLike } from './session.js'
+import { stageAdmissionRefusal, unreadableMissionRefusal } from './stage-admission.js'
 
 /**
  * The resolver lives in `authorization.ts` and is re-exported here so a
@@ -57,6 +70,16 @@ export interface ToolAuthorization {
     name: string
     /** Resolve this turn's authorization; runs once per call, never at registration. */
     authorization: () => ChatAuthorization
+    /**
+     * Extra admission resolver, evaluated AFTER the centralized stage table.
+     *
+     * It can only ADD a refusal: the table in `stage-admission.ts` is always
+     * checked first, so a registration site cannot opt out of it. The calling
+     * agent is handed over because the admission question is about that
+     * agent's mission; a resolver that cannot answer must throw (a throwing
+     * resolver is refused, never treated as permission).
+     */
+    admission?: (agent?: AgentLike) => string | undefined
 }
 
 /**
@@ -88,11 +111,45 @@ function resolveSafely(resolve: () => ChatAuthorization): ChatAuthorization {
     return { state: 'unrestricted', reason: '授权解析抛错：按本地会话处理' }
 }
 
+/** The calling agent of one tool call: the host passes it in the execution context. */
+function callingAgent(exec: unknown): AgentLike | undefined {
+    if (typeof exec !== 'object' || exec === null) return undefined
+    let agent: unknown
+    try {
+        agent = (exec as { agent?: unknown }).agent
+    } catch {
+        return undefined
+    }
+    return typeof agent === 'object' && agent !== null ? (agent as AgentLike) : undefined
+}
+
 /**
- * Wrap one tool definition so an unauthorized chat session can only read the KB.
+ * The admission answer for one call: the centralized table, then the optional
+ * registration-site hook.
+ *
+ * Order matters for the contract, not just the wording: the table runs first, so
+ * a hook that returns `undefined` cannot turn a table refusal into permission.
+ * A throwing hook fails CLOSED for the same reason the table does — a broken
+ * admission read must not become a gate run.
+ */
+function admissionRefusal(input: ToolAuthorization, agent: AgentLike | undefined): string | undefined {
+    const staged = stageAdmissionRefusal({ toolName: input.name, ...(agent === undefined ? {} : { agent }) })
+    if (staged !== undefined) return staged
+    if (input.admission === undefined) return undefined
+    try {
+        const extra = input.admission(agent)
+        return typeof extra === 'string' && extra !== '' ? extra : undefined
+    } catch (error) {
+        return unreadableMissionRefusal(input.name, error instanceof Error ? error.message : String(error))
+    }
+}
+
+/**
+ * Wrap one tool definition so the suite's preconditions hold before it runs.
  *
  * @param definition - the `defineTool(...)` result (any object with `execute`).
- * @param input - the registered name and the per-call authorization resolver.
+ * @param input - the registered name, the per-call authorization resolver and an
+ *   optional extra admission resolver (add-only; see {@link ToolAuthorization}).
  * @returns a shallow copy with only `execute` replaced; a definition without an
  *   `execute` function is returned unchanged (there is nothing to guard).
  */
@@ -106,6 +163,8 @@ export function guardTool<T>(definition: T, input: ToolAuthorization): T {
         if (authorization.state === 'unauthorized' && !CHAT_READONLY_TOOLS.includes(input.name)) {
             return CHAT_UNAUTHORIZED_REFUSAL
         }
+        const refusal = admissionRefusal(input, callingAgent(args[1]))
+        if (refusal !== undefined) return refusal
         return original.apply(this === undefined ? definition : this, args)
     }
     return { ...definition, execute }

@@ -1,3 +1,55 @@
+## [未发布]
+
+### 门禁 · 规格批准前不能跑门禁/登记证据/派单/交付：阶段准入表（`dsh-eng-core`）
+
+上一刀（0.9.5）只把**写操作**锁在已批准的规格上。不写仓库文件的工具此前没有任何前置条件，于是真机出现了
+这个顺序：mission `immudb-1-9-x-lean-20261210-161412` 的规格批准于 09:31:35，而 08:36:27 / 08:42:51
+已经跑过两次 `quality_gate_run`（PASS）、08:42:51 用 `team_delegate(role=qa)` 派了子代理、08:50:59
+用 `evidence_record(command)` 登记了证据。在被审批的对象尚未批准时产出的门禁裁决，不是关于那次批准的证据。
+
+- **集中维护的两张表（AC-001）**：新增 `packages/dsh-eng-core/src/stage-admission.ts`。
+  `SPEC_APPROVED_TOOLS` = `quality_gate_run`、`evidence_record`、`mission_complete`、`release_record`、
+  `deploy_plan`、`deploy_run`、`deploy_verify`、`deploy_rollback`、`coverage_check`、`mutation_check`、
+  `flaky_check`、`budget_check`、`contract_check`、`secret_scan`、`dependency_audit`、`split_plan`、
+  `team_delegate`（17 个，测试逐字钉住集合）；`IMPLEMENT_STAGE_TOOLS` = 只有 `team_delegate`，它额外要求
+  `mission.stage === 'implement'`。插件不持有任何条目：17 个注册点一行未改。
+- **判定从 mission 记录读（AC-002）**：`resolveStageAdmission({ stores, toolName, agent })` —— 未绑定
+  mission 放行（API 嵌入 / 聊天 / `spec_create` 之前的非 mission 场景）；工具不在表里放行（连 store 都不读）；
+  `mission.spec` 已记录但 `spec.approvedAt` 缺失 → 拒绝并给出"先 `test_design_review` → `spec_approve`"；
+  `team_delegate` 在已进入流水线（有 spec 且有 stage）但不是 `implement` 阶段 → 拒绝并点名当前阶段与要求阶段。
+  拒绝时**不调用原工具**（原 `execute` 0 次调用，由 TC-5103/TC-5104/TC-5105 的计数桩钉住）。
+- **接线仍在唯一的包装器里（AC-003）**：`guardTool` 在调用原 `execute` 前先判定阶段准入，拒绝时与未授权
+  会话一样**返回文本**；workspace 与会话绑定从**调用时的执行上下文**（`exec.agent.session.header.cwd` +
+  会话绑定）读取，所以插件侧零改动、也不可能各自放宽。`ToolAuthorization.admission` 是可选的**追加**判定，
+  在表之后求值（返回 `undefined` 不能撤销表里的拒绝）。`kb_*`、`spec_*`、`test_design_review`、`orchestrate`、
+  `plan_*`/`adr_*`、`interaction_*`、`suite_status`、`audit_report`、各 `*_status` 等 20 个表外工具
+  在批准前照常可用（TC-5107 与表外工具用例逐一钉住）。
+- **fail-closed，与 0.9.5 的授权接缝相反**：`stageAdmissionRefusal` 把读取抛错（store 抛错、会话绑定里的
+  mission id 逃出 missions 目录）转成拒绝文本并按"规格未批准"处理——这里的默认动作是跑门禁、签回执，
+  "读不到"若放行，坏掉的 `mission.json` 就是静默绕过。`resolveForAgent` 把"未绑定"与"绑定了但记录解析
+  不出来"都报成 `undefined`；后者由工具正文自己的 mission 解析拒绝（`team_delegate` 另有 §5.38.5 的
+  fail-closed 文案）。
+- **作用面（诚实记录）**：第 3 条只在 mission **已提交规格**（`mission.spec` 存在）时生效。这是为守住
+  "既有用例全过"：`dsh-quality-gate` / `dsh-coverage-gate` / `dsh-deploy-gate` / `dsh-supply-chain-gate`
+  的用例直接 `MissionStore.create()` 一个没有 `spec_create` 的裸 mission 跑门禁，`dsh-role-guard` 的
+  `split-gate.test.ts` 则拥有"mission 没提交规格时由拆分准入（§5.38.5）决定派发"的规则与文案；字面按
+  "所有绑定 mission 都必须有 `approvedAt`"实现会让这些包出现 60+ 条失败（实测 20+16+10+15 条，均在
+  本刀文件边界之外）。真机故障的形状（规格已提交、46 分钟后才批准）完全落在生效面内。
+- **回归与证据（AC-004）**：新增 `packages/dsh-eng-core/test/stage-admission.test.ts`
+  （TC-5101..TC-5107 + 结构/边界断言，14 条用例）；`docs/ARCHITECTURE.md` §5.41 写明两张表、判定顺序、
+  接入方式、三段拒绝文案与作用面；**既有用例全部未改动**（`scripts/verify.sh --quiet` 全绿，
+  `scripts/standards-check.sh --quiet` 全绿）。
+
+### 使用者影响
+
+- **①：批准前跑不了门禁与派单**——规格提交后、批准前调用 `quality_gate_run` / `evidence_record` /
+  `team_delegate` / 部署与交付等 17 个工具，会收到一段说明"先 `test_design_review` → `spec_approve`"的
+  拒绝文本，工具不会执行。
+- **②：批准后行为不变**——已批准规格的 mission、没有绑定 mission 的本地会话（API 嵌入 / 聊天 /
+  `spec_create` 之前）行为与之前逐字一致；写操作仍由 spec-gate 独立拦截。
+- **③：`team_delegate` 多一道阶段门**——规格已批准且 mission 已进入流水线时，只有 `implement` 阶段允许派单；
+  其余阶段拒绝并点名当前阶段。
+
 ## [0.9.5] — 2026-12-09
 
 ### 安全 · 未授权会话只能查知识库：17 个工具注册点统一走 `guardTool`（`dsh-eng-core` + 全部插件）

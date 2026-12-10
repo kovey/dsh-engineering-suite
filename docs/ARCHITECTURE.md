@@ -2798,6 +2798,81 @@ suite-doctor 的 `suite_init`/`suite_config`）全部经由 `guardTool`，由 TC
 `authorization()` 抛错 → `unrestricted` 且记日志、`restricted:false`、`no-target`、包装器对 `unrestricted`
 透明、元数据保留、未授权时原 `execute` 0 次调用、16 个包 / 17 个注册点的结构断言）。
 
+### 5.41 阶段准入（stage admission）：规格批准前不跑门禁、不登记证据、不派单、不交付（`dsh-eng-core`）
+
+第 5.37 节把"写操作"锁在了已批准的规格上，第 5.40 节把"未授权的聊天会话"锁在了知识库里。两者之间还剩
+一道真实的门：**不写仓库文件的工具没有任何"规格已批准"的前置条件**。一次真机故障（`golang/evidence` 的
+mission `immudb-1-9-x-lean-20261210-161412`）把它暴露出来——规格批准于 09:31:35，而此前
+08:36:27 / 08:42:51 已经跑了两次 `quality_gate_run`（PASS）、08:42:51 用 `team_delegate(role=qa)` 派了
+子代理、08:50:59 用 `evidence_record(command)` 登记了证据。顺序就是问题本身：在被审批的对象还没被批准时
+产出的门禁结果，不是关于那次批准的证据。
+
+**A. 两张表（`dsh-eng-core/src/stage-admission.ts`，集中维护，插件侧不持有任何条目）。**
+
+要求「规格已批准」的 17 个工具（按名字排序，测试逐字钉住这个集合）：
+
+| 分类 | 工具 |
+|------|------|
+| 质量与测试有效性 | `quality_gate_run`、`coverage_check`、`mutation_check`、`flaky_check`、`budget_check`、`contract_check` |
+| 供应链 | `secret_scan`、`dependency_audit` |
+| 证据与交付 | `evidence_record`、`mission_complete`、`release_record` |
+| 部署 | `deploy_plan`、`deploy_run`、`deploy_verify`、`deploy_rollback` |
+| 拆分与派发 | `split_plan`、`team_delegate` |
+
+额外要求「当前阶段 = `implement`」的只有 `team_delegate`（`IMPLEMENT_STAGE_TOOLS`）：它是唯一一个
+"派出去的子代理会带着实现权写代码"的工具。其余 16 个只要求规格已批准。
+
+**不在表里**的工具保持原样，这是本节的另一半（不是遗漏）：只读查询（`kb_*`、`*_status`、
+`audit_report`、`plan_status`）、规格编写（`spec_create`、`spec_amend`、`spec_status`、
+`test_design_review`）、流水线控制（`orchestrate`）、记录与提问（`plan_*`、`adr_*`、
+`interaction_*`）以及 `suite_status`——它们正是"走到批准"的路径，批准前必须可用。
+
+**B. 判定函数。** `resolveStageAdmission({ stores, toolName, agent, cwd? })` 只读 mission 记录，
+按顺序回答：
+
+1. 工具不在表里 → 放行（连 store 都不读）；
+2. 会话/委派父会话没有绑定 mission → 放行（非 mission 场景：API 嵌入、聊天、`spec_create` 之前）；
+3. 绑定的 mission 已经提交了规格（`mission.spec` 存在，即 `spec_create` 写过）且 `spec.approvedAt`
+   缺失 → 拒绝；
+4. 属于 `IMPLEMENT_STAGE_TOOLS`、mission 已进入流水线（有 spec 且有 stage）且 `mission.stage !== 'implement'`
+   → 拒绝并点名当前阶段与要求阶段。
+
+第 3/4 条的适用面是**已进入受门禁流程的 mission**：裸 mission 记录（直接调 `MissionStore.create()`，
+没有 `spec_create` 的规格）与没有 stage 的 mission 保持历史行为。这条边界不是放水，是既有测试与既有
+角色守卫的契约：`dsh-quality-gate` / `dsh-coverage-gate` / `dsh-deploy-gate` / `dsh-supply-chain-gate`
+的用例直接建 mission 跑门禁（从未提交规格），`dsh-role-guard` 的 `split-gate.test.ts` 拥有
+"mission 没提交规格时由拆分的准入检查（§5.38.5）决定派发"这条规则及其中文文案。真机故障的形状
+（规格已提交、46 分钟后才批准）完全落在第 3 条里。
+
+**C. 接入：仍然只有 `guardTool` 一个包装器。** `dsh-eng-core/src/tool-guard.ts` 的 `guardTool` 在调用原
+`execute` 前多做一次判定，拒绝时与未授权会话一样**返回文本、不调用原 `execute`**（"先执行再返回不允许"
+不算拒绝：门禁已经读过配置、写过台账、派过子代理）。判定所需的 workspace 与会话绑定都从**调用时的执行
+上下文**取（`execute(args, exec)` 的 `exec.agent.session.header.cwd` + 会话绑定），所以
+**17 个注册点一行未改**——插件不传 stores、不声明准入，也就不可能各自放宽（负向约束由构造保证）。
+如需按宿主的 `layout` 覆盖换一个 store 根，`ToolAuthorization.admission` 是可选的**追加**判定：
+它在表之后求值，返回 `undefined` 不能撤销表里的拒绝。
+
+**D. 拒绝文案（模型读到的就是这段）。**
+
+- 未批准：`` `<tool>` 需要先有已批准的规格（mission `<id>` 当前未审批）：先 `test_design_review` → `spec_approve`，再运行门禁/登记证据/派发或交付。规格批准前只允许澄清需求、写规格、评审测试设计与查询知识库。``
+- 阶段不符：`` `<tool>` 只能在 implement 阶段运行（mission `<id>` 当前阶段：`<stage>`；要求阶段：`implement`）：先推进流水线到 implement 阶段，再派发子代理。阶段准入是硬约束，子代理的人设与工具白名单由 implement 阶段绑定。``
+- 读不出来（fail-closed）：`` `<tool>` 无法读取 mission 记录（<原因>），按「规格未批准」处理（fail-closed）：修复 mission.json 或重新 spec_create → test_design_review → spec_approve 后再运行。``
+
+**E. 为什么这里 fail-closed，而 §5.40 的授权接缝 fail-open。** 两个接缝的失败模式不同：授权接缝读不到
+就按本地会话处理，否则一个坏掉的聊天服务会把终端操作员锁在门外；阶段准入的默认动作是**跑门禁、签回执**，
+"读不到"如果变成放行，坏掉的 `mission.json` 就是一条静默绕过。所以 `stageAdmissionRefusal` 把读取抛错
+（store 抛错、绑定里的 mission id 逃出 missions 目录）转成拒绝文本，`admission` 钩子抛错同样按拒绝处理。
+`resolveForAgent` 把"没有绑定"与"绑定了但记录解析不出来"都报成 `undefined`；后者不是本模块能区分的，
+表里的工具自己在正文里再解析一次 mission 并拒绝（`team_delegate` 更是在 §5.38.5 的准入检查里带着
+"读不出来 ≠ 没开拆分"的 fail-closed 文案）。
+
+测试面：`packages/dsh-eng-core/test/stage-admission.test.ts` 的 TC-5101..TC-5107 加结构/边界断言——
+未批准时 17 个工具逐一被拒且原 `execute` **0 次**调用、批准后放行、批准但非 implement 阶段拒绝
+（`spec-clarify`/`spec-approve`/`split`/`split-review`/`quality-verify`/`delivery` 全拒，`implement` 放行）、
+未绑定 mission 放行、`kb_search` / `spec_create` 等 20 个表外工具照常执行、委派子会话继承父会话的 mission、
+精确集合断言（17 条，加/删一条即失败）、读取抛错时 fail-closed（含绑定逃逸目录的真实路径）、
+追加钩子只能加不能减。
+
 ## 6. 为什么这样切分
 
 - **一个关注点一个插件**：门禁可以单独失效（例如先只上 quality-gate），不影响其它环节。
