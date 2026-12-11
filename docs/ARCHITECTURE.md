@@ -95,6 +95,9 @@ spec-clarify → test-design-review → spec-approve → implement → quality-v
 - **门禁失败**：按 `onFail` 回退到指定阶段（默认上一个），并把这次失败记入 `stages/<id>.json`。
 - **迭代熔断**：同一阶段累计尝试超过 `maxAttempts` 时不再回退，mission 置为 `blocked` 并输出
   熔断报告，交给人处理。
+- **已交付即终点**：`start` / `rerun` / `resume` / `advance` 对 `delivered` mission 一律拒绝，
+  且判定在 `bindSession` **之前**——拒绝不会写阶段记录、不改状态、也不改写会话绑定；
+  已交付 mission 的阶段记录与状态是回执的一部分，要改需求请新建 mission。
 - **断点恢复**：`mission.stage` + `stages/*.json` 就是断点，`orchestrate resume` 从那里继续。
 - **条件边（路径二）**：出口策略由宿主的 `gate.verdict` 声明（`pass-only` / `pass-or-warn`），配合
   `next` / `onFail` / `maxAttempts` 就是"条件路由 + 循环 + 熔断"。
@@ -583,6 +586,12 @@ bash scripts/standards-check.sh [--quiet]
 （时间 + 类型 + 编号 + 改动前后 + 理由）与"已作废编号"，`spec_status` 也显示最近改动。
 于是流程自动回到 `test_design_review` → `spec_approve`，`spec-approved` 阶段门禁重新生效——
 这就是"按标准流程"在代码里的含义。
+
+**已交付的 mission 不再接受规格改写**：`spec_amend`（含预算整组重声明）与 `spec_create`（显式
+`missionId` 与会话绑定的 mission 两条路径都算）在入口处就拒绝 `status === 'delivered'` 的 mission，
+不改任何字段、不重渲染规格文件——回执绑定了交付时的修订、门禁与证据，把它打回 `draft`
+就是**静默抹掉交付事实**（2026-12-11 真机踩到的破坏性缺陷）。要改需求请新建 mission：
+新 mission 会走完整的 `spec_create` → `test_design_review` → `spec_approve`，并拿到自己的回执与审批。
 
 ### 5.9 变更影响分析（`dsh-impact-gate`）：把"改这里会影响谁"变成事实
 

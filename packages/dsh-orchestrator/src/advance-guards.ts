@@ -33,6 +33,40 @@ export function entryGateRefusal(mission: MissionRecord, stage: StageConfig, out
 }
 
 /**
+ * A mission the pipeline may no longer move: `blocked` or `delivered`.
+ *
+ * Both are terminal for the pipeline, for different reasons, and neither may be
+ * "advanced past": `blocked` is the breaker's latch (or a person's stop), and
+ * `delivered` is a signed receipt. The refusal happens BEFORE anything is
+ * written — in particular before `bindSession` — so refusing costs nothing and
+ * a retry starts from the same state.
+ * @param mission - the mission being asked to move.
+ * @param action - the action name, quoted in the refusal.
+ */
+export function finishedMissionRefusal(mission: MissionRecord, action: string): string | undefined {
+    const delivered = deliveredRefusal(mission, action)
+    if (delivered !== undefined) return delivered
+    return blockedRefusal(mission, action)
+}
+
+/**
+ * `delivered` is the end of the pipeline: the receipt binds the stage records,
+ * the status and the evidence that shipped. Rewriting any of them (or binding
+ * the session to it again) would describe a delivery that never happened, so
+ * the fix is a NEW mission with its own approval and receipt.
+ */
+function deliveredRefusal(mission: MissionRecord, action: string): string | undefined {
+    if (mission.status !== 'delivered') return undefined
+    return [
+        `mission ${mission.id} 已交付（delivered）：回执不可改写，拒绝执行 ${action}。`,
+        '已交付的 mission 不再接受编排：阶段记录、状态与会话绑定都是这份回执的一部分。',
+        '',
+        '下一步：需要继续这项工作就新建 mission（spec_create → test_design_review → spec_approve），' +
+            '新 mission 会拿到自己的门禁与回执；只需查看现状用 orchestrate({ action: "status" })。',
+    ].join('\n')
+}
+
+/**
  * The circuit breaker's latch: a `blocked` mission stays blocked until a human
  * explicitly releases it. Without this, `resume`/`advance` would quietly turn
  * the breaker's verdict into ordinary progress.

@@ -18,7 +18,8 @@
  * @module dsh-spec-gate/amend
  */
 
-import { planAmendment, type AmendRequest, type MissionStore, type SpecChange } from 'dsh-eng-core'
+import { planAmendment, type AmendRequest, type MissionRecord, type MissionStore, type SpecChange } from 'dsh-eng-core'
+import { deliveredMissionRefusal } from './delivered.js'
 import { renderSpec } from './spec.js'
 
 /** Everything the tool needs. */
@@ -47,8 +48,8 @@ export function amendMissionSpec(
     by: string,
 ): AmendOutcome {
     const mission = deps.store.read(missionId)
-    if (mission === undefined) {
-        return { ok: false, problem: `mission ${missionId} 不存在。`, nextSteps: '先 spec_create 建立规格。' }
+    if (mission === undefined || mission.status === 'delivered') {
+        return amendmentRefusal(missionId, mission)
     }
     const spec = mission.spec
     if (spec === undefined) {
@@ -103,4 +104,21 @@ export function amendMissionSpec(
         removedCases: plan.removedCases,
         file,
     }
+}
+
+/**
+ * The refusal for a mission that is gone or already delivered.
+ *
+ * A delivered mission is refused BEFORE any plan is computed: `planAmendment`
+ * has no idea what a receipt is, and every write below this point (status,
+ * spec, test design, spec artifact) would rewrite a shipped fact. Nothing is
+ * touched on this path — the caller renders the text and returns.
+ * @param missionId - the mission named in the request.
+ * @param mission - the stored record, when it exists.
+ */
+function amendmentRefusal(missionId: string, mission: MissionRecord | undefined): AmendOutcome {
+    if (mission === undefined) {
+        return { ok: false, problem: `mission ${missionId} 不存在。`, nextSteps: '先 spec_create 建立规格。' }
+    }
+    return { ok: false, problem: deliveredMissionRefusal(missionId) }
 }

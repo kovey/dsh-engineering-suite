@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
-import { MissionStoreRegistry, resolveLayout, specReviewDigest } from 'dsh-eng-core'
+import { MissionStoreRegistry, resolveLayout, specReviewDigest, type MissionStore } from 'dsh-eng-core'
 import { appendDelegation } from 'dsh-eng-core/delegations'
 import { createFakeHost, fakeAgent, runText, tempWorkspace, type FakeHost } from 'dsh-eng-core/testing'
 
@@ -2596,3 +2596,132 @@ test('a policy=never seam rejection says exactly that, and does not record a hum
     )
 })
 
+
+// --- 已交付的 mission 不可被规格改写（2026-12-11，真机缺陷） ----------------------
+
+/**
+ * Every file under a directory, as raw bytes.
+ *
+ * "Refused without changes" must mean BYTE-identical — not "the status still
+ * looks right". The defect this pins was a silent `status: 'draft'` write; a
+ * field-by-field assertion would happily miss a touched `updatedAt` or a
+ * re-rendered artifact.
+ */
+function snapshotTree(dir: string): Map<string, Buffer> {
+    const snapshot = new Map<string, Buffer>()
+    if (!fs.existsSync(dir)) return snapshot
+    const walk = (current: string): void => {
+        for (const entry of fs.readdirSync(current, { withFileTypes: true }).sort((left, right) => left.name.localeCompare(right.name))) {
+            const full = path.join(current, entry.name)
+            if (entry.isDirectory()) walk(full)
+            else snapshot.set(path.relative(dir, full), fs.readFileSync(full))
+        }
+    }
+    walk(dir)
+    return snapshot
+}
+
+/** Create an approved mission through the real tools, then deliver it. */
+async function deliveredMission(options: { approvalOutcome?: 'allowed-once' | 'rejected' } = {}): Promise<{
+    fake: FakeHost
+    store: MissionStore
+    id: string
+    artifacts: string
+}> {
+    const fake = host({ ...(options.approvalOutcome === undefined ? {} : { approvalOutcome: options.approvalOutcome }) })
+    await fake.runTool('spec_create', DRAFT)
+    await fake.runTool('spec_approve', {})
+    const store = new MissionStoreRegistry().for(fake.cwd)
+    const mission = store.active('session-1')
+    assert.ok(mission !== undefined, 'precondition: the mission is bound to the session')
+    assert.equal(store.read(mission.id)?.spec?.approvedAt !== undefined, true, 'precondition: the specification is approved')
+    store.update(mission.id, (current) => ({ ...current, status: 'delivered' }))
+    // Seed an evidence row too: the byte comparison must cover every artifact a
+    // refused call could have touched, not just mission.json.
+    store.appendEvidence(mission.id, { kind: 'manual', summary: '交付时登记的证据', recordedBy: 'test' })
+    return { fake, store, id: mission.id, artifacts: path.join(fake.cwd, '.dsh', 'missions', mission.id) }
+}
+
+test('TC-5503 spec_amend refuses a DELIVERED mission and leaves every byte unchanged', async () => {
+    const { fake, store, id, artifacts } = await deliveredMission({ approvalOutcome: 'allowed-once' })
+    const before = snapshotTree(artifacts)
+    assert.ok(before.has('mission.json'), 'precondition: the snapshot covers mission.json')
+    assert.ok(before.has('evidence.jsonl'), 'precondition: the snapshot covers the evidence ledger')
+
+    const out = runText(await fake.runTool('spec_amend', { part: 'criterion', action: 'add', text: '交付之后新增的要求' }))
+    assert.match(out, /未改动/)
+    assert.match(out, /已交付/)
+    assert.match(out, /回执不可改写/)
+    assert.match(out, /spec_create 新建 mission/)
+
+    const after = store.read(id)
+    assert.equal(after?.status, 'delivered', 'spec_amend 绝不允许把 delivered 打回 draft')
+    assert.equal(after?.spec?.revision, 1, '规格版本不得变化')
+    assert.deepEqual(after?.spec?.acceptanceCriteria.map((criterion) => criterion.id), ['AC-001', 'AC-002'])
+    assert.equal(after?.spec?.changes, undefined, '拒绝不得写入变更历史')
+    assert.deepEqual([...snapshotTree(artifacts)], [...before], '拒绝前后 mission.json 与阶段目录逐字节一致')
+})
+
+test('TC-5503b the budget route of spec_amend is refused for a delivered mission too', async () => {
+    // The defect had TWO write paths: `planAmendment` and the budget
+    // re-declaration. Guarding only the first would leave the same hole behind
+    // `spec_amend({ budgets: [...] })`.
+    const { fake, store, id, artifacts } = await deliveredMission({ approvalOutcome: 'allowed-once' })
+    const before = snapshotTree(artifacts)
+    const out = runText(
+        await fake.runTool('spec_amend', {
+            budgets: [{ id: 'p95-health', name: '健康检查 p95', metric: 'durationMs', command: 'true', threshold: { max: 50 } }],
+        }),
+    )
+    assert.match(out, /未改动/)
+    assert.match(out, /已交付/)
+    assert.equal(store.read(id)?.status, 'delivered')
+    assert.equal(store.read(id)?.spec?.revision, 1)
+    assert.deepEqual([...snapshotTree(artifacts)], [...before])
+})
+
+test('TC-5504 spec_create refuses to rewrite a DELIVERED mission by id and writes nothing', async () => {
+    const { fake, store, id, artifacts } = await deliveredMission({ approvalOutcome: 'allowed-once' })
+    const before = snapshotTree(artifacts)
+    const run = await fake.runTool('spec_create', { ...DRAFT, missionId: id, title: '重写已交付任务' })
+    assert.equal(run.isError, true, runText(run))
+    const text = String(run.content)
+    assert.match(text, /已交付/)
+    assert.match(text, /回执不可改写/)
+    assert.match(text, /spec_create 新建 mission/)
+
+    const after = store.read(id)
+    assert.equal(after?.status, 'delivered', 'spec_create 不得重置 status')
+    assert.equal(after?.spec?.title, DRAFT.title, 'spec 不得被重写')
+    assert.equal(after?.spec?.revision, 1)
+    assert.deepEqual([...snapshotTree(artifacts)], [...before], '拒绝前后逐字节一致')
+})
+
+test('TC-5504b spec_create refuses the session-bound DELIVERED mission even without a missionId', async () => {
+    // Omitting `missionId` means "revise the bound mission", so the same rule
+    // must apply: otherwise a delivered mission could be reset to draft by
+    // simply not naming it.
+    const { fake, store, id, artifacts } = await deliveredMission({ approvalOutcome: 'allowed-once' })
+    const before = snapshotTree(artifacts)
+    const run = await fake.runTool('spec_create', { ...DRAFT, title: '隐式重写已交付任务' })
+    assert.equal(run.isError, true, runText(run))
+    assert.match(String(run.content), /已交付/)
+    assert.equal(store.read(id)?.status, 'delivered')
+    assert.equal(store.read(id)?.spec?.title, DRAFT.title)
+    assert.deepEqual([...snapshotTree(artifacts)], [...before])
+})
+
+test('TC-5501 an UNDELIVERED mission still amends normally (control)', async () => {
+    const fake = host()
+    await fake.runTool('spec_create', DRAFT)
+    const store = new MissionStoreRegistry().for(fake.cwd)
+    const id = store.active('session-1')?.id
+    assert.ok(id !== undefined)
+
+    const out = runText(await fake.runTool('spec_amend', { part: 'criterion', action: 'add', text: '健康检查在 1 秒内返回' }))
+    assert.match(out, /已改动规格（revision 2）/)
+    const after = store.read(id)
+    assert.equal(after?.status, 'draft', 'amend 仍按原语义回到 draft：人批准的是上一版文档')
+    assert.equal(after?.spec?.revision, 2)
+    assert.deepEqual(after?.spec?.acceptanceCriteria.map((criterion) => criterion.id), ['AC-001', 'AC-002', 'AC-003'])
+})

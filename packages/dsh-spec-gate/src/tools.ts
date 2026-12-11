@@ -4,7 +4,7 @@
  */
 
 import path from 'node:path'
-import { tuiReview, type NvimTuiLike, type ReviewArtifacts } from './review.js'
+import { tuiReview, type NvimTuiLike, type ReviewArtifacts } from './review.js'; import { deliveredAmendRefusal, specCreateTarget } from './delivered.js'
 import { approvalArtifacts, delegatedCallerOf, reviewThroughQuestions, type QuestionsLike } from './review-questions.js'
 import { assertMandateReusable, assertTestDesignApproved, renderApprovalPrompt } from './spec-approval.js'
 import { defineTool } from '@deepseek-ai/dsh-tools'; import { authorizationResolver, guardTool, type ToolRegistrationContext } from 'dsh-eng-core/tool-guard'
@@ -955,7 +955,7 @@ export function registerTools(
                         throw new Error(`mission "${args.missionId}" 不存在：改规格请传已存在的 missionId，新建请省略该参数。`)
                     }
                 }
-                const existing = store.resolveForAgent(agent, { ...(args.missionId === undefined ? {} : { explicitId: args.missionId }) })
+                const existing = specCreateTarget(store, agent, args.missionId)
                 if (milestone === undefined && effective.milestoneRequired && milestoneOf(existing) === undefined) {
                     // A rewrite of a mission that already HAS a milestone inherits
                     // it (omitting the argument means "do not change it"), so the
@@ -1320,6 +1320,7 @@ export function registerTools(
                         '下一步：先 `spec_create` 建立规格；已有规格的 mission 请显式传 missionId。',
                     ].join('\n')
                 }
+                if (mission.status === 'delivered') return deliveredAmendRefusal(mission.id)
                 const by = sessionIdOf(agent) ?? 'spec_amend'
                 const spec = mission.spec
                 if (spec === undefined) {

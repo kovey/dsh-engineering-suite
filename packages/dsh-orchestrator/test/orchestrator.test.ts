@@ -871,20 +871,15 @@ test('a receipt from an earlier round cannot stamp the current one (regression)'
     const store = storeFor(fake.cwd)
     approveMission(store, id)
     delegateStage(fake.cwd, id)
-    // Deliver once.
+    // Reach the verification stage, record a passing gate and issue a receipt
+    // BEFORE the delivery stage is entered: that receipt belongs to an earlier
+    // round and must not stamp this one. (The setup used to deliver first and
+    // then `rerun` implement — a delivered mission is now refused by every
+    // pipeline action, so the stale receipt is seeded without re-opening it.)
     for (let index = 0; index < 4; index += 1) await orchestrate(fake, { action: 'advance' })
     await new Promise((resolve) => setTimeout(resolve, 5))
     recordPassGate(store, id)
-    await orchestrate(fake, { action: 'advance' })
-    await new Promise((resolve) => setTimeout(resolve, 5))
     issueReceipt(store, id)
-    assert.match(await orchestrate(fake, { action: 'advance' }), /已是最后一个阶段/)
-
-    // Roll back into a new round: the old receipt must not satisfy delivery.
-    await orchestrate(fake, { action: 'rerun', stageId: 'implement' })
-    for (let index = 0; index < 3; index += 1) await orchestrate(fake, { action: 'advance' })
-    await new Promise((resolve) => setTimeout(resolve, 5))
-    recordPassGate(store, id)
     const enteredDelivery = await orchestrate(fake, { action: 'advance' })
     assert.match(enteredDelivery, /delivery/)
     const stale = await orchestrate(fake, { action: 'advance' })
@@ -2698,4 +2693,95 @@ test('quality-pass: a PASS followed by a BLOCK in the same stage does not leave 
     const result = await orchestrate(fake, { action: 'advance', verdict: 'PASS' })
     assert.match(result, /回退|impl|BLOCK/, `最新裁决是 BLOCK，不得晋级：${result}`)
     assert.equal(stageFile(cwd, id, 'quality').state, 'failed', '阶段必须记为失败并回退')
+})
+
+// --- 已交付的 mission 不可被编排改写（2026-12-11，真机缺陷） -----------------------
+
+/**
+ * Every file under a directory, as raw bytes.
+ *
+ * "Refused without changes" must mean BYTE-identical: a delivered mission's
+ * `mission.json` and `stages/*.json` are what the receipt describes, so a
+ * re-serialised record (a bumped `updatedAt`, a rewritten stage file) is
+ * already a changed delivery — even when the status still reads `delivered`.
+ */
+function snapshotTree(dir: string): Map<string, Buffer> {
+    const snapshot = new Map<string, Buffer>()
+    if (!fs.existsSync(dir)) return snapshot
+    const walk = (current: string): void => {
+        for (const entry of fs.readdirSync(current, { withFileTypes: true }).sort((left, right) => left.name.localeCompare(right.name))) {
+            const full = path.join(current, entry.name)
+            if (entry.isDirectory()) walk(full)
+            else snapshot.set(path.relative(dir, full), fs.readFileSync(full))
+        }
+    }
+    walk(dir)
+    return snapshot
+}
+
+/**
+ * Run one pipeline action against a delivered mission and assert that NOTHING
+ * moved: status, stage records, and the session binding (which `start` writes
+ * before it looks at the stage — the exact order this defect needed fixed).
+ */
+async function assertDeliveredActionRefused(action: 'start' | 'rerun' | 'resume' | 'advance', extra: Record<string, unknown> = {}): Promise<void> {
+    disposeHosts()
+    const cwd = tempWorkspace(`orchestrator-delivered-${action}-`)
+    const fake = host({ cwd })
+    const store = storeFor(cwd)
+    const id = 'm-delivered'
+    parkMission(store, cwd, id, 'spec-clarify')
+    store.update(id, (current) => ({ ...current, status: 'delivered' }))
+    // Seed an evidence row too: the byte comparison must cover every artifact a
+    // refused call could have touched (mission.json, stages/*.json, evidence).
+    store.appendEvidence(id, { kind: 'manual', summary: '交付时登记的证据', recordedBy: 'test' })
+    const artifacts = path.join(cwd, '.dsh', 'missions', id)
+    const before = snapshotTree(artifacts)
+    assert.ok(before.has('mission.json'), 'precondition: the snapshot covers mission.json')
+    assert.ok(before.has(path.join('stages', 'spec-clarify.json')), 'precondition: the snapshot covers the stage records')
+    assert.ok(before.has('evidence.jsonl'), 'precondition: the snapshot covers the evidence ledger')
+    const sessionFile = path.join(cwd, '.dsh', 'state', 'sessions', 'session-1.json')
+    const bindingBefore = fs.readFileSync(sessionFile)
+
+    const text = await orchestrate(fake, { action, ...extra })
+    assert.match(text, /已交付/, `delivered mission 必须被拒绝：${text}`)
+    assert.match(text, new RegExp(`拒绝执行 ${action}`))
+    assert.match(text, /会话绑定/, '拒绝文案要说明绑定不会被改写')
+    assert.equal(store.read(id)?.status, 'delivered', 'status 不得变化')
+    assert.deepEqual(fs.readFileSync(sessionFile), bindingBefore, '会话绑定文件必须逐字节不变（start 也不得先 bindSession）')
+    assert.deepEqual([...snapshotTree(artifacts)], [...before], 'mission.json 与 stages/ 必须逐字节一致')
+    assert.deepEqual(fs.readdirSync(path.join(cwd, '.dsh', 'missions')), [id], '不得新建 mission')
+}
+
+test('TC-5505 orchestrate start refuses a DELIVERED mission before it can bind the session', async () => {
+    await assertDeliveredActionRefused('start', { summary: '再开一次' })
+})
+
+test('TC-5506a orchestrate rerun refuses a DELIVERED mission', async () => {
+    await assertDeliveredActionRefused('rerun', { stageId: 'spec-clarify' })
+})
+
+test('TC-5506b orchestrate resume refuses a DELIVERED mission', async () => {
+    await assertDeliveredActionRefused('resume')
+})
+
+test('TC-5506c orchestrate advance refuses a DELIVERED mission', async () => {
+    await assertDeliveredActionRefused('advance')
+})
+
+test('TC-5502 an UNDELIVERED mission still starts normally and binds the session (control)', async () => {
+    disposeHosts()
+    const cwd = tempWorkspace('orchestrator-undelivered-start-')
+    const fake = host({ cwd })
+    const text = await orchestrate(fake, { action: 'start', summary: '正常开始' })
+    assert.match(text, /已开始/, text)
+    const id = missionIdOf(cwd)
+    const binding = JSON.parse(fs.readFileSync(path.join(cwd, '.dsh', 'state', 'sessions', 'session-1.json'), 'utf8')) as {
+        missionId?: string
+        stage?: string
+    }
+    assert.equal(binding.missionId, id, '未交付的 mission 照旧绑定会话')
+    assert.equal(binding.stage, 'spec-clarify')
+    assert.equal(storeFor(cwd).read(id)?.status, 'draft')
+    assert.equal(stageFile(cwd, id, 'spec-clarify').state, 'entered')
 })

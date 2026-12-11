@@ -1,3 +1,42 @@
+## [未发布] — 2026-12-11
+
+### 修复 · 已交付的 mission 不能被重新打开：`spec_amend` / `spec_create` / `orchestrate` 对 `delivered` 一律硬拒绝（真机踩到的破坏性缺陷）
+
+用户真机踩到：对一条**已交付**的 mission 调 `spec_amend`，交付事实被静默抹掉。
+根因是 `packages/dsh-spec-gate/src/amend.ts` 的写入**无条件**写 `status: 'draft'`——它只检查 mission
+是否存在、规格是否存在，完全不看 `mission.status`；同一个洞还有三条平行入口：`spec_create` 复用同一
+missionId（以及"省略 missionId、改写会话绑定的 mission"这条隐式路径）同样把 `delivered` 重置成 `draft`；
+`orchestrate` 的 `start` 则**先 `bindSession` 再检查阶段**，对已交付 mission 调 `start` 会把会话重新绑定
+到这份"已完成"的工作上，`rerun`/`resume`/`advance` 也会继续写阶段记录。回执绑定的是交付那一刻的修订、
+门禁、证据与阶段记录，任何之一被改写，"已交付"就不再描述事实。
+
+- **规格侧（AC-001/AC-003）**：新增 `packages/dsh-spec-gate/src/delivered.ts`，集中拒绝文案
+  （`mission <id> 已交付：回执不可改写，规格不能再改。要改需求请用 spec_create 新建 mission…`）与
+  `specCreateTarget()`——`spec_create` 的显式 `missionId` 与会话绑定 mission **两条路径**都在解析处拒绝
+  delivered（解析只读，拒绝发生在任何写入之前）。`amend.ts` 在 `amendMissionSpec` 入口拒绝 delivered
+  （连 `planAmendment` 都不跑）；`tools.ts` 的 `spec_amend` 在预算分支（`budgets` / `part: 'budget'`，
+  它同样会写 `status: 'draft'`）之前也更早拒绝。
+- **编排侧（AC-002/AC-003）**：`packages/dsh-orchestrator/src/advance-guards.ts` 把 `blocked` 的 latch
+  扩成 `finishedMissionRefusal(mission, action)`（`delivered` 先判，`blocked` 语义不变），
+  `sequence.ts` 的 `start`/`rerun`/`resume`/`advance` 复用它——判定位于各自函数入口，**早于
+  `bindSession`、阶段工件写入与 `setStatus`**，拒绝路径一行不改。
+- **测试（AC-003/AC-004）**：`dsh-spec-gate` 新增 5 条（TC-5503 amend 拒 delivered 且 `mission.json`
+  逐字节一致；TC-5503b 预算路径同样拒绝；TC-5504 `spec_create` 显式 missionId 拒绝且 spec 未变；
+  TC-5504b 省略 missionId 的会话绑定路径同样拒绝；TC-5501 未交付 mission 的 amend 行为不变）。
+  `dsh-orchestrator` 新增 5 条（TC-5505 `start` 拒绝且 `state/sessions/*.json` 与会话绑定逐字节不变；
+  TC-5506a/b/c `rerun`/`resume`/`advance` 均拒绝且 `mission.json` + `stages/` 逐字节一致；
+  TC-5502 未交付 mission 的 `start` 照旧绑定会话）。两处"逐字节"都用整目录快照对比，
+  而不是字段断言——原缺陷正是一次"字段看起来还对"的改写。
+- **既有断言变更（一处，必须说明）**：`dsh-orchestrator` 的「a receipt from an earlier round cannot stamp
+  the current one」原先"先完整交付一次，再 `rerun` implement 进入新一轮"；`rerun` 对 delivered 现在是拒绝，
+  该设置已不可能。用例目的不变（上一轮的回执不得给本轮盖章），改为**进入 delivery 之前**签发回执再进入，
+  断言仍是「这是上一轮的回执」+ delivery 阶段记为 failed；原来"交付后 `advance` 说已是最后一个阶段"的断言
+  与新规则（delivered 拒绝 `advance`）直接矛盾，已随设置一起移除。其余既有用例一条未删、未放宽。
+- **文档**：`docs/ARCHITECTURE.md` §5.8（规格增/改/删）与 §5（编排）各补一段/一条：已交付 mission 不可再被
+  规格或编排改写，要改需求请新建 mission（新 mission 有自己的审批与回执）。
+- **回归**：`bash scripts/verify.sh --quiet`、`bash scripts/standards-check.sh --quiet` 全绿
+  （结构规范保持零新增/零恶化：`amend.ts` 的 `amendMissionSpec` 与 `sequence.ts` 都在基线上，改动是行数中性的）。
+
 ## [0.9.6] — 2026-12-11
 
 ### 修复 · doctor 误读 `im.unmappedWorkspace=local`：策略解析补第三种值、未知值显式记录；通道注册后清除陈旧的「未安装」缺陷（`dsh-suite-doctor`、`dsh-interaction-gate`）

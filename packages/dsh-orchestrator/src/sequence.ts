@@ -32,7 +32,7 @@ import {
     type StageResult,
 } from 'dsh-eng-core'
 import type { OrchestratorConfig } from './config.js'
-import { blockedRefusal, entryGateRefusal } from './advance-guards.js'
+import { entryGateRefusal, finishedMissionRefusal } from './advance-guards.js'
 import { dispatchStageEntry } from './split-stage-dispatch.js'
 import { shouldDispatch, type DispatchDeps, type DispatchOutcome } from './dispatch.js'
 import { scopedDeps } from './effective-split.js'
@@ -611,8 +611,8 @@ function statusReport(deps: SequenceDeps, probes: Record<string, PluginProbe>, c
 
 /** `start` — resolve or create the mission and enter the first stage. */
 async function startAction(deps: SequenceDeps, probes: Record<string, PluginProbe>, ctx: CallContext, args: OrchestrateArgs): Promise<string> {
-    const blocked = ctx.mission === undefined ? undefined : blockedRefusal(ctx.mission, args.action)
-    if (blocked !== undefined) return blocked
+    const finished = ctx.mission === undefined ? undefined : finishedMissionRefusal(ctx.mission, args.action)
+    if (finished !== undefined) return finished
 
     const first = deps.config.stages[0]
     if (first === undefined) {
@@ -1005,8 +1005,8 @@ function splitReviewAskRefusal(deps: SequenceDeps, ctx: CallContext, stage: Stag
 
 /** `advance` — settle the current stage and enter the next one. */
 async function advanceAction(deps: SequenceDeps, probes: Record<string, PluginProbe>, ctx: CallContext, args: OrchestrateArgs): Promise<string> {
-    const blocked = ctx.mission === undefined ? undefined : blockedRefusal(ctx.mission, args.action)
-    if (blocked !== undefined) return blocked
+    const finished = ctx.mission === undefined ? undefined : finishedMissionRefusal(ctx.mission, args.action)
+    if (finished !== undefined) return finished
 
     const mission = ctx.mission
     if (mission === undefined) {
@@ -1331,8 +1331,8 @@ async function enterStage(
 
 /** `rerun` — re-enter a stage (attempt += 1) with the circuit breaker armed. */
 async function rerunAction(deps: SequenceDeps, probes: Record<string, PluginProbe>, ctx: CallContext, args: OrchestrateArgs): Promise<string> {
-    const blocked = ctx.mission === undefined ? undefined : blockedRefusal(ctx.mission, args.action)
-    if (blocked !== undefined) return blocked
+    const finished = ctx.mission === undefined ? undefined : finishedMissionRefusal(ctx.mission, args.action)
+    if (finished !== undefined) return finished
 
     const mission = ctx.mission
     if (mission === undefined) {
@@ -1371,8 +1371,8 @@ async function rerunAction(deps: SequenceDeps, probes: Record<string, PluginProb
 
 /** `resume` — re-enter the persisted `mission.stage` (断点恢复). */
 async function resumeAction(deps: SequenceDeps, probes: Record<string, PluginProbe>, ctx: CallContext, args: OrchestrateArgs): Promise<string> {
-    const blocked = ctx.mission === undefined ? undefined : blockedRefusal(ctx.mission, args.action)
-    if (blocked !== undefined) return blocked
+    const finished = ctx.mission === undefined ? undefined : finishedMissionRefusal(ctx.mission, args.action)
+    if (finished !== undefined) return finished
 
     const mission = ctx.mission
     if (mission === undefined) {
