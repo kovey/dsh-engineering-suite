@@ -1,4 +1,4 @@
-## [未发布] — 2026-12-11
+## [0.9.7] — 2026-12-11
 
 ### 修复 · 已交付的 mission 不能被重新打开：`spec_amend` / `spec_create` / `orchestrate` 对 `delivered` 一律硬拒绝（真机踩到的破坏性缺陷）
 
@@ -36,6 +36,15 @@ missionId（以及"省略 missionId、改写会话绑定的 mission"这条隐式
   规格或编排改写，要改需求请新建 mission（新 mission 有自己的审批与回执）。
 - **回归**：`bash scripts/verify.sh --quiet`、`bash scripts/standards-check.sh --quiet` 全绿
   （结构规范保持零新增/零恶化：`amend.ts` 的 `amendMissionSpec` 与 `sequence.ts` 都在基线上，改动是行数中性的）。
+
+### 使用者影响（v0.9.6 → v0.9.7）
+
+- **①：已交付 mission 的规格与编排操作会被拒绝**——对 `delivered` 的 mission 调 `spec_amend` / `spec_create`，
+  或调 `orchestrate` 的 `start` / `rerun` / `resume` / `advance`，都会收到明确的拒绝文本（回执不可改写）；要改需求请用
+  `spec_create` 新建 mission（新 mission 有自己的审批与回执）。
+- **②：拒绝是逐字节无副作用的**——`mission.json`、`stages/`、`evidence` 账本与 `state/sessions/*.json` 会话绑定都不变，
+  不存在"改了一半"的中间态（新增用例以整目录逐字节快照钉住）。
+- **③：升级后需重启宿主**——拒绝逻辑在插件加载期生效，不重启则旧进程仍会接受对已交付 mission 的改写。
 
 ## [0.9.6] — 2026-12-11
 
