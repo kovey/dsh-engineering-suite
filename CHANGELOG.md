@@ -1,4 +1,4 @@
-## [未发布]
+## [0.9.6] — 2026-12-11
 
 ### 修复 · doctor 误读 `im.unmappedWorkspace=local`：策略解析补第三种值、未知值显式记录；通道注册后清除陈旧的「未安装」缺陷（`dsh-suite-doctor`、`dsh-interaction-gate`）
 
@@ -144,6 +144,16 @@
   `spec_create` 之前）行为与之前逐字一致；写操作仍由 spec-gate 独立拦截。
 - **③：`team_delegate` 多一道阶段门**——规格已批准且 mission 已进入流水线时，只有 `implement` 阶段允许派单；
   其余阶段拒绝并点名当前阶段。
+
+### 使用者影响（v0.9.5 → v0.9.6）
+
+- **①：规格批准前不能跑门禁/登记证据/派单/交付**——包括**从未 `spec_create` 的裸 mission**：`quality_gate_run`、
+  `evidence_record`、`team_delegate`、部署与交付类 17 个工具会**直接拒绝**（不执行），拒绝文本里给出下一步
+  （`test_design_review` → `spec_approve`）。
+- **②：`team_delegate` 只能在 `implement` 阶段**——规格已批准、mission 已进入流水线时，其余阶段拒绝并点名当前阶段。
+- **③：`suite_status` 不再把 `im.unmappedWorkspace=local` 误报成 `refuse` 阻塞**——doctor 与运行时策略同源
+  （`local` 正确解析为"不走 IM、交宿主接缝"）；`chat-interaction` 通道注册成功后，陈旧的「未安装」缺陷也会被清除。
+- **④：升级后需重启宿主**——阶段准入与 doctor 的改动在插件加载期生效，不重启则旧进程仍按上一版准入规则运行。
 
 ## [0.9.5] — 2026-12-09
 
