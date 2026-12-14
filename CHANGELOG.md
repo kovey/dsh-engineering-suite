@@ -1,3 +1,40 @@
+## [未发布] — 2026-12-14
+
+### 变更 · 15 个插件接受 dsh 0.3.x：40 行 peer 上界放宽到 `<0.4.0-0`，0.4 仍被拒（15 个 `package.json`、`docs/RC1-COMPAT.md`）
+
+rc1（`@deepseek-ai/dsh@0.3.0-rc.1`）自带的 `evaluatePluginCompatibility` 会逐个校验 `@deepseek-ai/dsh*` peer 范围，
+而我们 15 个插件声明的是 `">=0.2.0-rc.1 <0.2.3-0"`——不覆盖 `0.3.0-rc.1`。这不是警告：rc1 的插件管理器对未豁免的
+不兼容包是**拒绝安装**（`rejected(preflight, "nothing was installed")`），已安装的是**启动时拒绝加载**
+（profile 启动时对该 profile 拒绝加载，直到为这些确切版本授予豁免）。所以「代码不改」不等于「装上就能跑」，
+清单必须跟上；这条改动就是那 40 行声明。
+
+- **清单（AC-001）**：`@deepseek-ai/dsh-agent` / `-dsh-llm` / `-dsh-tools` / `-dsh-subagent` / `-dsh-subprocess`
+  五个 peer 的上界从 `<0.2.3-0` 改为 `<0.4.0-0`，共 **40 行 / 15 个 `package.json`**
+  （`grep -c "<0.2.3-0" packages/*/package.json` 全为 0；`<0.4.0-0` 计数 40；
+  `git diff --stat` = 15 files changed, 40 insertions(+), 40 deletions(-)）。**只换字符串**：键名、行序、
+  `@deepseek-ai/cordis: "^4.0.4"`、`engines`、`exports`、`dsh.bundle` 一个字符没动，源码零改动（AC-004）。
+- **实测三条边界（AC-002）**：用 rc1 自己的判定器（`.tmp/rc1/install/node_modules/@deepseek-ai/dsh-app-boot`
+  的 `evaluatePluginCompatibility(manifest, exemptions, runtimeVersion)`）把 16 个 `package.json` 原样喂进去、
+  只换 `runtimeVersion`：`0.2.2-rc.5` **16/16 通过**、`0.3.0-rc.1` **16/16 通过**（改动前是 1/16）、
+  `0.4.0-rc.1` 与 `0.4.0` 各 **15 个被拒**（唯一通过的是没有 dsh peer 的 `dsh-eng-core`）——
+  上界确实把 0.4 关在门外，没有被改成无上界。
+- **文档（AC-003）**：`docs/RC1-COMPAT.md` §4.1 从「必须改」改为「**已改（v0.9.8）**」，写入这次改动的
+  40 行清单（文件 / 行号 / peer 名）与三条边界的实测矩阵（含 `0.3.0` / `0.4.0` 正式版），
+  §0 结论摘要、§3.3 #20、§7 核对表与 §8.2 风险 1 同步为「已改」。
+- **回归**：`bash scripts/verify.sh --quiet` → all green（build / type-check / per-package tests / cross-package
+  integration / tooling self-test / host API audit 六段）；`bash scripts/standards-check.sh --quiet` → PASS
+  （exit 0，零新增/零恶化：本次只动 `package.json` 与 Markdown，不进结构规范的源码口径）。
+
+### 使用者影响（v0.9.7 → v0.9.8）
+
+- **①：dsh 0.3.x 上那道「不兼容就拒绝安装 / 拒绝加载」的硬闸不再拦本套件**——rc1 的兼容性预检
+  对 15 个插件由「不兼容」变为「兼容」（`0.3.0-rc.1` 16/16），安装与加载路径不再因 peer 上界被拒；
+  `0.2.2-rc.5` 同时仍然通过，同一份清单继续覆盖 0.2.x。
+- **②：0.4 仍会被拒，这是有意的**——上界是 `<0.4.0-0` 而不是 `*`：`0.4.0-rc.1` 与 `0.4.0` 实测 15 个包全部 REFUSED。
+  dsh 0.4 发布时需要重新评估兼容并单独放宽，不会「悄悄」装上。
+- **③：这条改动不解决 rc1 的 Node 下限**——rc1 要求 Node `^24.22.3 || >=26.13.1`（本机 `v24.18.0` 仍低于下限）；
+  本次只解决「清单被判不兼容」，不解决运行时版本要求，升级 rc1 前仍需先升 Node。
+
 ## [0.9.7] — 2026-12-11
 
 ### 修复 · 已交付的 mission 不能被重新打开：`spec_amend` / `spec_create` / `orchestrate` 对 `delivered` 一律硬拒绝（真机踩到的破坏性缺陷）
