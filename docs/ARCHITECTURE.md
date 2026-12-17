@@ -2773,10 +2773,19 @@ TUI 上，打回之后的追问浮窗一闪而过，`ask` 永远等不到回答�
 | `unrestricted` | 没有 `chatInteraction` 服务 / 没有 `authorization()` / `restricted:false` | **照常执行**（本地 TUI、SDK、CLI 都属于这一类） |
 | `authorized` | `authorized:true` | 照常执行 |
 | `unauthorized` | `restricted:true` 且 `authorized` 不是 `true` | **未授权会话 = 只读知识库**：只放行 `kb_search` / `kb_status` |
-| `no-target` | `ok:false`：这个回合没有绑定的会话记录 | **照常执行**（调用者就是本地操作员，与 TUI 同义） |
+| `no-target` | `ok:false` 且 `code:'no-target'`（0.4.2 的 `fail()`）或没有 `code`（0.4.0–0.4.1）：这个回合没有绑定的会话记录 | **照常执行**（调用者就是本地操作员，与 TUI 同义） |
 
-`ok:false` 先判（"没有会话可判"不是"被拒绝"），然后 `restricted:false`，再 `authorized:true`，
-其余一律 `unauthorized`——**默认拒绝**：一个读不懂的回复不会变成放行，但也不会变成阻断。
+**两种回复形状都要认（0.4.2 真机缺陷的修复）**：`dsh-chat-interaction` 0.4.0–0.4.1 的
+`authorization()` 返回平铺的 `{ ok:true, authorized, restricted }`；0.4.2 改成了 `ApiResult`：
+成功是 `{ ok:true, value:{ authorized, restricted } }`，失败是 `{ ok:false, code, message }`
+（`dist/api.js` 的 `ok(value)` / `fail(code, message)`）。`interpret()` 先读 `value`（是对象时）里的
+`authorized` / `restricted`，**缺字段时回退顶层**（兼容平铺形状），也读 `fail()` 的 `code` 与 `message`。
+本次修复前它只读顶层 `reply.restricted` / `reply.authorized`，在 0.4.2 下这两个字段永远是 `undefined`，
+于是**所有会话都被判成 `unauthorized`**（授权闸门把所有人拦在知识库里）——这是那条真机缺陷的根因。
+判定优先级不变：`ok:false` 先判（`code === 'no-target'` 或没有 `code` → `no-target`，`reason` 里带上
+`message`；**其它 `code` 按失败读取处理**：记一行日志 + `unrestricted`，不误判成拒绝），然后
+`restricted === false`，再 `authorized === true`，其余一律 `unauthorized`——**默认拒绝**：一个读不懂
+（字段全缺或类型不对）的回复不会变成放行，但也不会变成阻断。
 
 **B. 包装器（`dsh-eng-core/src/tool-guard.ts`）。** 每个插件注册工具时先包一层。解析器**在注册时构造一次**、
 **在调用时解析**（一个进程同时服务多个会话，注册时不知道是谁在调用）：
@@ -2822,7 +2831,11 @@ suite-doctor 的 `suite_init`/`suite_config`）全部经由 `guardTool`，由 TC
 
 测试面：`packages/dsh-eng-core/test/authorization.test.ts` 的 TC-4901..TC-4909（四态 × 白名单内/外、
 `authorization()` 抛错 → `unrestricted` 且记日志、`restricted:false`、`no-target`、包装器对 `unrestricted`
-透明、元数据保留、未授权时原 `execute` 0 次调用、16 个包 / 17 个注册点的结构断言）。
+透明、元数据保留、未授权时原 `execute` 0 次调用、16 个包 / 17 个注册点的结构断言）与
+TC-6001..TC-6007、TC-6009（0.4.2 嵌套 `value` 成功形状、嵌套 `restricted:false` / `authorized:false`、
+`ok:false+no-target` 的 `message`、`ok:false` 非 `no-target` 的 fail-open、字段全缺/类型不对仍 fail-closed；
+TC-6007 是契约用例：冻结的 0.4.2 样本常驻断言，且在本机装有 `dsh-chat-interaction@0.4.2` 时直接用其
+`dist/api.js` 的 `createChatApi(...).authorization()` 真实返回值做 live 断言）。
 
 ### 5.41 阶段准入（stage admission）：规格批准前不跑门禁、不登记证据、不派单、不交付（`dsh-eng-core`）
 

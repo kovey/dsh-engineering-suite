@@ -3,9 +3,16 @@
  *
  * The suite's tools used to be reachable by anyone who could reach the agent:
  * a terminal operator, an SDK embedder, and — since IM was wired in — a chat
- * user whose session was never authorized. `dsh-chat-interaction` 0.4.0 answers
- * that question (`api.authorization()` → `{ ok, authorized, restricted }`) and
- * this module is the ONE place the suite reads it.
+ * user whose session was never authorized. `dsh-chat-interaction` answers that
+ * question (`api.authorization()`) and this module is the ONE place the suite
+ * reads it.
+ *
+ * Two reply shapes are recognised (both are real, one per upstream generation):
+ *
+ *  - 0.4.0–0.4.1 (flat): `{ ok: true, authorized, restricted }`.
+ *  - 0.4.2 (wrapped): `ApiResult` — `{ ok: true, value: { authorized, restricted } }`
+ *    and `{ ok: false, code, message }` (`fail()` in `dist/api.js`). The nested
+ *    `value` is read first; a missing field there falls back to the top level.
  *
  * Four states, and why each is what it is:
  *
@@ -18,9 +25,11 @@
  *  - `authorized` — the chat service says this turn's session is authorized.
  *  - `unauthorized` — the chat service says it is not. Only the knowledge base
  *    stays reachable (see `tool-guard.ts`).
- *  - `no-target` — `ok: false`: there is no chat session bound to this turn
- *    (nobody asked from a chat, or no source record). Treated like the local
- *    surface: the caller is the operator at the keyboard.
+ *  - `no-target` — `ok: false` with `code: 'no-target'` (0.4.2) or no `code`
+ *    at all (0.4.0–0.4.1): there is no chat session bound to this turn (nobody
+ *    asked from a chat, or no source record). Treated like the local surface:
+ *    the caller is the operator at the keyboard. Any OTHER `ok: false` code is
+ *    a failed read (fail-open + logged), never silently treated as a denial.
  *
  * The seam is read WITHOUT a target on purpose: `authorization()` with no
  * argument means "the session of the current agent turn". Guessing a
@@ -43,13 +52,27 @@ export interface ChatAuthorization {
     reason: string
 }
 
-/** Structural view of one `api.authorization()` reply (dsh-chat-interaction 0.4.0). */
+/**
+ * Structural view of one `api.authorization()` reply — both shapes in one type:
+ * the flat 0.4.0–0.4.1 reply and the 0.4.2 `ApiResult` (`value` / `code` /
+ * `message`).
+ */
 export interface ChatAuthorizationReply {
-    /** `false` = there is no chat session bound to this turn. */
+    /** `false` = there is no chat session bound to this turn (or the call failed). */
     readonly ok?: boolean
+    /** The 0.4.2 wrapper: `{ ok: true, value: { authorized, restricted } }`. */
+    readonly value?: {
+        readonly authorized?: boolean
+        readonly restricted?: boolean
+    }
     readonly authorized?: boolean
     /** `false` = this chat is not restricted at all (no authorization needed). */
     readonly restricted?: boolean
+    /** 0.4.2 `fail(code, message)`: `'no-target'` is "no session", others fail open. */
+    readonly code?: string
+    /** 0.4.2 `fail(code, message)` human sentence (quoted in the reason). */
+    readonly message?: string
+    /** 0.4.0–0.4.1 optional sentence (quoted in the reason). */
     readonly reason?: string
 }
 
@@ -104,7 +127,12 @@ function authorizationOf(api: unknown): (() => unknown) | undefined {
     return () => call.call(api)
 }
 
-/** Turn one reply into a state, with `ok:false` → `no-target` first (the design's order). */
+/** One field of a nested (possibly absent) reply object; `undefined` when absent. */
+function fieldOf(record: unknown, key: string): unknown {
+    return typeof record === 'object' && record !== null ? unwrap(record, key) : undefined
+}
+
+/** Turn one reply into a state, with `ok:false` handled before the success flags. */
 function interpret(reply: unknown, log: AuthorizationLog | undefined): ChatAuthorization {
     if (typeof reply !== 'object' || reply === null) {
         return failOpen(log, `authorization() 的回复不是对象（收到 ${typeof reply}）`)
@@ -114,18 +142,34 @@ function interpret(reply: unknown, log: AuthorizationLog | undefined): ChatAutho
     let restricted: unknown
     let authorized: unknown
     let stated: unknown
+    let code: unknown
+    let message: unknown
     try {
         ok = unwrap(reply, 'ok')
-        restricted = unwrap(reply, 'restricted')
-        authorized = unwrap(reply, 'authorized')
+        code = unwrap(reply, 'code')
+        message = unwrap(reply, 'message')
         stated = unwrap(reply, 'reason')
+        // 0.4.2 wraps its answer in `value`; a missing field there falls back to
+        // the flat 0.4.0–0.4.1 top-level shape. Never default a missing field to
+        // a grant: `restricted === false` / `authorized === true` only match an
+        // explicitly readable value, so a reply with neither stays `unauthorized`.
+        const nested = unwrap(reply, 'value')
+        const nestedRestricted = fieldOf(nested, 'restricted')
+        const nestedAuthorized = fieldOf(nested, 'authorized')
+        restricted = nestedRestricted !== undefined ? nestedRestricted : unwrap(reply, 'restricted')
+        authorized = nestedAuthorized !== undefined ? nestedAuthorized : unwrap(reply, 'authorized')
     } catch (error) {
         return failOpen(log, `authorization() 回复的字段读取失败：${reasonOf(error)}`)
     }
-    const detail = typeof stated === 'string' && stated !== '' ? `（chat-interaction：${stated}）` : ''
+    const said = typeof message === 'string' && message !== '' ? message : stated
+    const detail = typeof said === 'string' && said !== '' ? `（chat-interaction：${said}）` : ''
     if (ok === false) {
-        // Not "denied": there is no chat session to judge. The caller is local.
-        return { state: 'no-target', reason: `没有与当前回合绑定的会话记录，按本地操作员处理${detail}` }
+        if (code === undefined || code === null || code === 'no-target') {
+            // Not "denied": there is no chat session to judge. The caller is local.
+            return { state: 'no-target', reason: `没有与当前回合绑定的会话记录，按本地操作员处理${detail}` }
+        }
+        // Any other failure code is a failed read, never a silent denial.
+        return failOpen(log, `authorization() 返回失败（code=${String(code)}）${detail}`)
     }
     if (restricted === false) {
         return { state: 'unrestricted', reason: `会话未启用授权限制${detail}` }

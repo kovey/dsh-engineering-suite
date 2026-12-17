@@ -1,3 +1,31 @@
+## [未发布] — 2026-12-17
+
+### 修复 · 授权解析兼容 `dsh-chat-interaction` 0.4.2 的包装回复：真机上「所有会话被判未授权」的根因（`packages/dsh-eng-core`）
+
+真机缺陷：`dsh-chat-interaction@0.4.2` 把 `api.authorization()` 的返回值改成了 `ApiResult`——
+成功是 `{ ok:true, value:{ authorized, restricted } }`、失败是 `{ ok:false, code, message }`
+（`dist/api.js` 的 `ok(value)` / `fail(code, message)`）。`packages/dsh-eng-core/src/authorization.ts`
+的 `interpret()` 只读顶层 `reply.restricted` / `reply.authorized`，在这两种形状下它们永远 `undefined`，
+于是每个回合都落到 `return { state: 'unauthorized' }`——授权闸门把**所有人**（本地 TUI 与已授权聊天
+也一样）都判成未授权，工具面只剩知识库可读。
+
+- **成功侧（AC-001）**：`value` 是对象时优先读它的 `authorized`/`restricted`，缺字段回退顶层；顶层平铺
+  形状（0.4.0–0.4.1）照旧可读。优先级不变：`restricted === false` → `unrestricted`；`authorized === true`
+  → `authorized`；其余 → `unauthorized`。
+- **失败侧（AC-002）**：读 `code` 与 `message`。`code === 'no-target'`（或旧平铺形状没有 `code`）→
+  `no-target`，`reason` 引用 `message`；其它 `code` 仍按失败读取 fail-open（记一行日志 + `unrestricted`），
+  不误判成拒绝。
+- **fail-closed（AC-003）**：字段全缺或类型不对仍 `unauthorized`；`restricted:true` + `authorized:false`
+  仍 `unauthorized`。既有断言零改动。
+- **测试（AC-004）**：`packages/dsh-eng-core/test/authorization.test.ts` 保留全部平铺形状旧用例，新增
+  TC-6001..TC-6006 与 TC-6009（0.4.2 嵌套成功 / 嵌套 `restricted:false` / 平铺回归 / 嵌套
+  `authorized:false` / `ok:false+no-target` 的 `message` / 字段缺失 fail-closed / `ok:false` 非
+  `no-target` fail-open）与 TC-6007 契约用例：冻结的 0.4.2 真实样本常驻断言，并在本机装有
+  `~/.dsh/profiles/tui/node_modules/dsh-chat-interaction/dist/api.js`（0.4.2）时直接调其
+  `createChatApi(...).authorization()` 的真实返回值做 live 断言。
+- **文档（AC-001/AC-002）**：`docs/ARCHITECTURE.md` §5.40 写明两种回复形状（平铺 0.4.0–0.4.1 / 嵌套
+  `value` 0.4.2）都要认、`fail()` 的 `code`/`message` 也要读，并记录本次真机根因。
+
 ## [0.9.8] — 2026-12-14
 
 ### 变更 · 15 个插件接受 dsh 0.3.x：40 行 peer 上界放宽到 `<0.4.0-0`，0.4 仍被拒（15 个 `package.json`、`docs/RC1-COMPAT.md`）

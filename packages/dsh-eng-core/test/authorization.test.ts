@@ -20,9 +20,10 @@
 
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 // The guard is a SUBPATH export (`dsh-eng-core/tool-guard`), not part of the
 // package's main entry: `index.ts` had already reached the repository's
 // exported-surface budget, and the suite's convention for a new module is a
@@ -373,4 +374,180 @@ test('localOnlyAuthorization is unrestricted without probing (the im.channel=off
     const guarded = guardTool(definition, { name: 'interaction_ask', authorization: localOnlyAuthorization })
     assert.equal(call(guarded), 'ran:interaction_ask')
     assert.equal(calls.length, 1)
+})
+
+// --- chat-interaction 0.4.2: wrapped `ApiResult` replies (TC-6001..TC-6007) ---
+//
+// 0.4.2 changed `api.authorization()` to return an `ApiResult`:
+//   const ok = (value) => ({ ok: true, value })
+//   const fail = (code, message) => ({ ok: false, code, message })
+// (source: dsh-chat-interaction@0.4.2 dist/api.js:38-39 and `authorization()`
+// at dist/api.js:580-593). The pre-fix `interpret` only read top-level
+// `authorized`/`restricted`, which are always `undefined` in this shape, so
+// every turn fell through to `unauthorized` — the whole authorization gate
+// judged EVERY conversation unauthorized on the real host. The flat
+// 0.4.0–0.4.1 cases above stay untouched: both shapes must keep working.
+
+test('TC-6001 a 0.4.2 wrapped authorized reply is authorized (nested value wins, missing fields fall back)', () => {
+    const nested = resolveChatAuthorization({
+        api: { authorization: () => ({ ok: true, value: { authorized: true, restricted: true } }) },
+    })
+    assert.equal(nested.state, 'authorized')
+    // Missing nested fields fall back to the flat top-level shape (AC-001).
+    const fallback = resolveChatAuthorization({
+        api: { authorization: () => ({ ok: true, value: {}, authorized: true, restricted: true }) },
+    })
+    assert.equal(fallback.state, 'authorized')
+    // The nested value wins over a conflicting top-level field.
+    const precedence = resolveChatAuthorization({
+        api: { authorization: () => ({ ok: true, value: { authorized: false, restricted: true }, authorized: true }) },
+    })
+    assert.equal(precedence.state, 'unauthorized')
+})
+
+test('TC-6002 a 0.4.2 wrapped restricted:false reply is unrestricted', () => {
+    const resolved = resolveChatAuthorization({
+        api: { authorization: () => ({ ok: true, value: { authorized: true, restricted: false } }) },
+    })
+    assert.equal(resolved.state, 'unrestricted')
+})
+
+test('TC-6003 the flat 0.4.0–0.4.1 success shape still works', () => {
+    const resolved = resolveChatAuthorization({
+        api: { authorization: () => ({ ok: true, authorized: true, restricted: true }) },
+    })
+    assert.equal(resolved.state, 'authorized')
+})
+
+test('TC-6004 a 0.4.2 wrapped authorized:false reply stays unauthorized', () => {
+    const resolved = resolveChatAuthorization({
+        api: { authorization: () => ({ ok: true, value: { authorized: false, restricted: true } }) },
+    })
+    assert.equal(resolved.state, 'unauthorized')
+})
+
+test('TC-6005 a 0.4.2 no-target failure is no-target and quotes the message', () => {
+    const message = '无法确定当前会话：请在 agent 回合内调用，或显式传 { channel, chatId }'
+    const resolved = resolveChatAuthorization({
+        api: { authorization: () => ({ ok: false, code: 'no-target', message }) },
+    })
+    assert.equal(resolved.state, 'no-target')
+    assert.ok(resolved.reason.includes(message), 'the upstream message must be quoted in the reason')
+})
+
+test('TC-6006 missing or mistyped fields stay unauthorized (fail-closed)', () => {
+    const shapes: unknown[] = [
+        { ok: true, value: {} },
+        { ok: true, value: null },
+        { ok: true },
+        {},
+        { ok: true, value: { authorized: 'yes', restricted: 'no' } },
+    ]
+    for (const reply of shapes) {
+        const resolved = resolveChatAuthorization({ api: { authorization: () => reply } })
+        assert.equal(resolved.state, 'unauthorized', `reply ${JSON.stringify(reply)} must not grant access`)
+    }
+})
+
+test('TC-6009 a 0.4.2 failure with a non-no-target code fails open and is logged', () => {
+    const { logger, warnings } = recorder()
+    const resolved = resolveChatAuthorization(
+        { api: { authorization: () => ({ ok: false, code: 'internal', message: 'socket closed' }) } },
+        logger,
+    )
+    assert.equal(resolved.state, 'unrestricted', 'a failed read must not be misjudged as a denial')
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0] ?? '', /internal/)
+    assert.match(warnings[0] ?? '', /socket closed/)
+    // The wrapper follows the answer: local work is not blocked by a failed read.
+    const { definition, calls } = fixture('spec_create')
+    const guarded = guardTool(definition, { name: 'spec_create', authorization: () => resolved })
+    assert.equal(call(guarded), 'ran:spec_create')
+    assert.equal(calls.length, 1)
+})
+
+/** The subset of the installed 0.4.2 `dist/api.js` the contract case calls. */
+interface InstalledChatApi {
+    authorization: () => unknown
+}
+
+interface InstalledApiModule {
+    createChatApi: (deps: Record<string, unknown>) => InstalledChatApi
+}
+
+/** The installed `dsh-chat-interaction` module under the TUI profile, if present. */
+async function installedChatInteraction(): Promise<{ version: string; module: InstalledApiModule } | undefined> {
+    const root = path.join(os.homedir(), '.dsh', 'profiles', 'tui', 'node_modules', 'dsh-chat-interaction')
+    const apiFile = path.join(root, 'dist', 'api.js')
+    const manifest = path.join(root, 'package.json')
+    if (!fs.existsSync(apiFile) || !fs.existsSync(manifest)) return undefined
+    const { version } = JSON.parse(fs.readFileSync(manifest, 'utf8')) as { version?: string }
+    const module = (await import(pathToFileURL(apiFile).href)) as unknown as InstalledApiModule
+    return { version: String(version ?? ''), module }
+}
+
+// Frozen replies produced by the real dsh-chat-interaction@0.4.2
+// `authorization()` (probed against
+// ~/.dsh/profiles/tui/node_modules/dsh-chat-interaction/dist/api.js, version
+// 0.4.2: `ok(value)` at line 38, `fail(code, message)` at line 39, and
+// `authorization()` at lines 580-593).
+const ZERO_FOUR_TWO = {
+    authorized: { ok: true, value: { authorized: true, restricted: true } },
+    unrestricted: { ok: true, value: { authorized: true, restricted: false } },
+    unauthorized: { ok: true, value: { authorized: false, restricted: true } },
+    noTarget: {
+        ok: false,
+        code: 'no-target',
+        message: '无法确定当前会话：请在 agent 回合内调用，或显式传 { channel, chatId }',
+    },
+}
+
+test('TC-6007 contract: real dsh-chat-interaction@0.4.2 authorization() replies parse correctly', async (t) => {
+    assert.equal(resolveChatAuthorization({ api: { authorization: () => ZERO_FOUR_TWO.authorized } }).state, 'authorized')
+    assert.equal(
+        resolveChatAuthorization({ api: { authorization: () => ZERO_FOUR_TWO.unrestricted } }).state,
+        'unrestricted',
+    )
+    assert.equal(
+        resolveChatAuthorization({ api: { authorization: () => ZERO_FOUR_TWO.unauthorized } }).state,
+        'unauthorized',
+    )
+    const noTarget = resolveChatAuthorization({ api: { authorization: () => ZERO_FOUR_TWO.noTarget } })
+    assert.equal(noTarget.state, 'no-target')
+    assert.ok(noTarget.reason.includes(ZERO_FOUR_TWO.noTarget.message))
+
+    // Live contract against the installed 0.4.2 when the TUI profile has it.
+    const installed = await installedChatInteraction()
+    if (installed === undefined) {
+        t.diagnostic('dsh-chat-interaction is not installed under ~/.dsh/profiles/tui; only the frozen 0.4.2 samples ran')
+        return
+    }
+    if (installed.version !== '0.4.2') {
+        t.diagnostic(`installed dsh-chat-interaction is ${installed.version}, pinned contract sample is 0.4.2; live check skipped`)
+        return
+    }
+    const target = { channel: 'feishu', chatId: 'oc_contract' }
+    const make = (authorize?: () => unknown): InstalledChatApi =>
+        installed.module.createChatApi({
+            hub: {},
+            log: () => {},
+            adapters: new Map(),
+            currentChat: () => target,
+            ...(authorize === undefined ? {} : { authorize }),
+        })
+    const live = {
+        authorized: make(() => ({ authorized: true, restricted: true })).authorization(),
+        unrestricted: make(() => ({ authorized: true, restricted: false })).authorization(),
+        unauthorized: make(() => ({ authorized: false, restricted: true })).authorization(),
+        noTarget: installed.module.createChatApi({ hub: {}, log: () => {}, adapters: new Map() }).authorization(),
+    }
+    assert.deepEqual(live.authorized, ZERO_FOUR_TWO.authorized)
+    assert.deepEqual(live.unrestricted, ZERO_FOUR_TWO.unrestricted)
+    assert.deepEqual(live.unauthorized, ZERO_FOUR_TWO.unauthorized)
+    assert.deepEqual(live.noTarget, ZERO_FOUR_TWO.noTarget)
+    assert.equal(resolveChatAuthorization({ api: { authorization: () => live.authorized } }).state, 'authorized')
+    assert.equal(resolveChatAuthorization({ api: { authorization: () => live.unrestricted } }).state, 'unrestricted')
+    assert.equal(resolveChatAuthorization({ api: { authorization: () => live.unauthorized } }).state, 'unauthorized')
+    assert.equal(resolveChatAuthorization({ api: { authorization: () => live.noTarget } }).state, 'no-target')
+    t.diagnostic(`live contract verified against installed dsh-chat-interaction@${installed.version}`)
 })
