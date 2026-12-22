@@ -4,7 +4,6 @@
  * (docs.md §9 "门禁不通过时给出可执行的下一步").
  * @module dsh-evidence-gate/report
  */
-
 import fs from 'node:fs'
 import path from 'node:path'
 import { describeFingerprint, formatTime, type GitFingerprint, type MissionRecord, type Receipt } from 'dsh-eng-core'
@@ -115,7 +114,7 @@ export function renderOverview(input: {
     )
     lines.push(`必填证据类型（config.requiredEvidenceKinds）: ${config.requiredEvidenceKinds.join(', ') || '（无）'}`)
     lines.push(
-        `其它门禁参数（生效值）: requireGate=${config.requireGate} / requireCleanTree=${config.requireCleanTree} / maxGateAgeMinutes=${config.maxGateAgeMinutes}`,
+        `其它门禁参数（生效值）: requireGate=${config.requireGate} / requireCleanTree=${config.requireCleanTree} / maxGateAgeMinutes=${config.maxGateAgeMinutes} / requireStandardsGate=${config.requireStandardsGate === undefined ? '未配置（有 standards.json 时自动要求）' : config.requireStandardsGate}`,
     )
     lines.push('fail-closed 检查表（mission_complete 的通过条件，缺一项即拒绝）:')
     lines.push(...renderChecklist(evaluation.checks))
@@ -180,6 +179,7 @@ export function renderDelivered(input: {
         `git 指纹: ${fingerprintText(outcome.receipt.git)}`,
         `规格 digest: ${mission.specDigest?.slice(0, 16) ?? '(none)'}`,
         ...(outcome.overrideNote === undefined ? [] : [`force 覆盖已留痕: ${outcome.overrideNote}`]),
+        ...(evaluation.standards.mode === 'exempt' ? [`规范门禁人工豁免已留痕: ${evaluation.standards.exemptionNote ?? 'requireStandardsGate=false'}`] : []),
         ...(text === undefined || text === '' ? [] : [`交付说明: ${text}`]),
         `交付前检查: ${evaluation.checks.filter((check) => check.ok).length}/${evaluation.checks.length} 通过。`,
         ...(unverified === undefined ? [] : [unverified]),

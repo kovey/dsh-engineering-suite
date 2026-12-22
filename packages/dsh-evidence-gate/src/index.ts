@@ -94,7 +94,7 @@ export function apply(ctx: Context, config: unknown = {}): void {
             stores,
             logger,
             approval: () => context.get('approval') as never,
-            // Optional: no dsh-knowledge-base means "nothing to refresh" (kb-sync.ts).
+            standardsGateMounted: () => context.tools.get('standards_check') !== undefined || context.get('standards-gate') !== undefined,
             knowledgeBase: () => context.get('knowledge-base') as never,
         })
 

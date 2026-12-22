@@ -58,6 +58,7 @@ function effectiveLines(config: EvidenceGateConfig, effective?: EffectiveEvidenc
         `${note}profile 只是默认值/上限，项目可用 \`.dsh/evidence-gate.json\` 细化；精确取值与来源以 \`evidence_status\` 为准。`,
         `- 必填证据类型：${kindsText(active)}——缺任何一类都会被拒绝。`,
         `- 门禁：来源 ${active.gateSource}；requireGate=${active.requireGate}；maxGateAgeMinutes=${active.maxGateAgeMinutes}。`,
+        `- 规范门禁（requireStandardsGate）：${active.requireStandardsGate === undefined ? '未配置——仓库有 standards.json 时自动要求本轮 standards 门禁 PASS' : active.requireStandardsGate ? '显式要求本轮 standards 门禁 PASS' : '显式 false（人工豁免，会记录为 manual 证据留痕，不静默跳过）'}。`,
         `- requireCleanTree=${active.requireCleanTree}——${cleanTree}。`,
         `- 发布台账：${ledger}；发布说明目录：${notesDir}；版本格式校验：${
             active.requireTagFormat === undefined ? '未启用（requireTagFormat 关闭）' : active.requireTagFormat

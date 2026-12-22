@@ -143,7 +143,7 @@ profile 的 loader 行 config           ← 宿主决策：是否启用、日志
 |---|---|---|---|
 | `dsh-quality-gate` | `.dsh/quality-gate.json` | `commands`（替换）、`limits`、`defaultTimeoutMs`、`maxOutputBytes`、`writeTools`、`turnStop`、`afterWrite` | `enabled`、`logFile`、布局 |
 | `dsh-spec-gate` | `.dsh/spec-gate.json` | `enforce`、`enforceBoundaries`、`writeTools`、`shellTools`、`shellPolicy`（只能收紧）、`shellAllowlist`（只能追加）、`boundaryExemptPaths`、`requireTestDesign`、`approval` | `enabled`、`logFile`、`rootDir`/`specsDir`/`missionsDir` |
-| `dsh-evidence-gate` | `.dsh/evidence-gate.json` | `requiredEvidenceKinds`、`requireGate`、`gateSource`、`requireCleanTree`、`maxGateAgeMinutes`、`maxOutputTail` | `enabled`、`logFile`、布局、**`allowForceOverride`**（它放松的是模型能主动传的 `force`）、`prompt` |
+| `dsh-evidence-gate` | `.dsh/evidence-gate.json` | `requiredEvidenceKinds`、`requireGate`、`gateSource`、`requireCleanTree`、`maxGateAgeMinutes`、`maxOutputTail`、`requireStandardsGate`（三态，见 §5.7.2）、`standardsGateSource` | `enabled`、`logFile`、布局、**`allowForceOverride`**（它放松的是模型能主动传的 `force`）、`prompt` |
 | `dsh-test-design-gate` | `.dsh/test-design-gate.json` | `minTextLength`、`strict`、`allowDanglingCase`、`requireAllScenarios` | `enabled`、`logFile`、布局、`prompt` |
 | `dsh-audit-trail` | `.dsh/audit-trail.json` | `snapshot.*`（开关/上限）、`writeTools`、`trackTools`、`ignoreTools`、`maxArgsSummary`、`maxResultTail`、`redactArgs` | `enabled`、`logFile`、`auditDir`/`rootDir`（审计轨迹的位置是部署决策）、`prompt` |
 
@@ -478,7 +478,7 @@ startActivation(...)  prompt = 阶段任务 + mission 上下文 + 规则（只�
         ↓ 与基线比对
 added → 门禁失败；known → 不失败；fixed → 报告"已消除"（重构的进度）
         ↓
-GateRecord(source: dsh-standards-gate) → 交付侧可要求"最新一条 PASS 且不早于最新 command/test 证据"
+GateRecord(source: dsh-standards-gate) → 交付侧在仓库声明了 standards.json 时自动要求"最新一条 PASS 且不早于最新 command/test 证据"（三态见 §5.7.2）
 ```
 
 四条不变量：
@@ -563,6 +563,45 @@ bash scripts/standards-check.sh [--quiet]
 把这条命令加进 `commands`，因此它现在真的决定交付。当前它是 exit 1（新增 5 / 恶化 2）——原因是上面的
 旧构建基线还没刷新，顺序是"**先重启宿主**（让插件加载修好的引擎）→ `standards_check({ accept: true, note })`
 经人工批准重冻基线（574 → 575）→ 脚本与插件同时回到 575 / 0"，而不是去改脚本或改基线绕开它。
+
+### 5.7.2 交付侧（`dsh-evidence-gate`）：`requireStandardsGate` 三态——声明了 `standards.json` 就不能绕过
+
+**为什么默认自动要求（真机 gateway 案例）**：`golang/gateway`（真机项目）的
+`.dsh/engineering-suite/standards.json` 存在（`maxFileLines: 400` 等），`internal/server/server.go` 1446 行且
+**没有任何基线**（所有违规都算新增）；但它的 `quality-gate.json` 只有 `go test ./...` 与 `go vet ./...`，
+`requireStandardsGate` 从未配置——旧实现的布尔默认是 `false`，于是交付流水线**从未调用 `standards_check`**，
+`mission_complete` 也不要求 standards 门禁，结构规范被整个绕过。仓库自己已经声明了规范，就不该再靠宿主
+「记得打开」这个开关：**没写这个键 = 有声明就自动要求**；要跳过必须由人显式写 `false`（并留下豁免痕迹）。
+
+三态规则（判定落点 `packages/dsh-evidence-gate/src/standards.ts`：`decideStandards`）：
+
+| `requireStandardsGate` 生效值 | 仓库有 standards 声明 | 交付时要求 |
+|---|---|---|
+| 显式 `true` | 有 / 无 | 要求本轮 standards 门禁 `PASS` |
+| 显式 `false` | 有 / 无 | 不要求；但这是**人工豁免**：写成一条 `manual` 证据、回执绑定它、交付报告写明"规范门禁人工豁免已留痕"（不得静默跳过） |
+| 未写（`undefined`） | 有 | **自动要求**本轮 standards 门禁 `PASS` |
+| 未写（`undefined`） | 无 | 不要求（保持现状；不新增检查项） |
+
+`standards.json` 的定位**复用 standards-gate 的解析规则**，不另写第二套路径规则：
+`dsh-eng-core` 的 `projectArtifactOf(layout, <repo>/.dsh/standards-gate.json 的 value, 'standardsFile', 'standards.json')`——
+仓库显式 `standardsFile` 优先，否则就是**布局根**下的 `standards.json`（未迁移仓库是 `.dsh/standards.json`，
+迁移后是 `.dsh/engineering-suite/standards.json`）。这与 `doctor` / `conformance` / `suite-doctor` 读的是同一个
+helper；已知边界：宿主若只在 profile 里给 `dsh-standards-gate` 配了非默认 `standardsFile` 而仓库没有项目级
+`.dsh/standards-gate.json`，跨插件看不到那份 profile，此时按布局根默认位置探测（需要时由人在仓库项目配置里
+写同样的 `standardsFile`，或显式 `requireStandardsGate: true`）。
+
+被要求时沿用既有三条（与质量门禁同一套 fail-closed 标准）：
+
+1. 最新一条 `source: dsh-standards-gate` 的裁决是 `PASS`；
+2. **晚于**最新 `command`/`test` 证据（同毫秒算陈旧，`kind=gate` 台账行不算证据，否则每条门禁都会被自己判旧）；
+3. 台账里有对应的 `kind=gate` 且 `data.gateId` 匹配的证据行（防伪造：手写 `gates/GATE-*.json` 拒绝）。
+
+缺任一条 → `mission_complete` 拒绝，清单里点名 `standards` 并给出下一步：运行 `standards_check`，
+然后重跑 `quality_gate_run` → `mission_complete`。
+
+**插件未挂载**（`tools.get('standards_check')` 探测不到）而仓库有 `standards.json` → 拒绝交付，文案给出两条路：
+挂载 `dsh-standards-gate`（然后运行 `standards_check`），或由人在项目配置 `.dsh/evidence-gate.json` 里显式写
+`"requireStandardsGate": false` 豁免（会记录为人工豁免）。不得把"没跑 standards 门禁"当作通过。
 
 ### 5.8 需求的增/改/删：编号是地址，修订即回到规格阶段
 

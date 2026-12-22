@@ -2207,3 +2207,189 @@ test('the missing-workspace refusal is a CONTEXT failure, not an argument error 
     assert.equal((error as { code?: unknown }).code, 'TOOL_CONTEXT_UNAVAILABLE')
     assert.match(error.message, /无法确定本会话的工作区/)
 })
+
+// --- standards 门禁三态（requireStandardsGate：显式 true/false/未写） -------------
+
+/** Write the repository's standards declaration (layout-relative path). */
+function writeStandardsFile(cwd: string, relative: string = path.join('.dsh', 'standards.json')): string {
+    const file = path.join(cwd, relative)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, JSON.stringify({ languages: { ts: { maxFileLines: 400 } } }))
+    return file
+}
+
+/** Pretend `dsh-standards-gate` is mounted (`tools.get('standards_check')`). */
+function mountStandardsGate(fake: FakeHost): void {
+    const ctx = fake.ctx as { tools: { register: (definition: { name: string }) => () => void } }
+    ctx.tools.register({ name: 'standards_check' })
+}
+
+/** Record one standards gate verdict through the store (writes the ledger row too). */
+function recordStandardsGate(store: MissionStore, missionId: string, state: 'PASS' | 'BLOCK' = 'PASS'): GateRecord {
+    return store.recordGate(missionId, {
+        source: 'dsh-standards-gate',
+        state,
+        reason: state === 'PASS' ? '本轮无新增违规' : '本轮有新增违规',
+        results: [],
+    })
+}
+
+/** Record command/test proofs and a fresh full quality gate (delivery otherwise ready). */
+async function readyToDeliver(fake: FakeHost, store: MissionStore, missionId: string): Promise<void> {
+    await recordProof(fake, missionId)
+    await sleep(5)
+    recordGate(store, missionId)
+}
+
+test('TC-6201 无配置 + 有 standards.json：自动要求并拒绝；PASS 且新鲜后通过 (AC-001, AC-002)', async () => {
+    const cwd = tempWorkspace('evidence-standards-tc6201-')
+    writeStandardsFile(cwd)
+    const fake = createFakeHost({ cwd })
+    apply(fake.ctx as never, { logFile: path.join(cwd, 'evidence-gate.log') })
+    mountStandardsGate(fake)
+    const store = new MissionStoreRegistry().for(cwd)
+    const missionId = seedMission(store, cwd, { title: '无配置但声明了 standards' })
+    await readyToDeliver(fake, store, missionId)
+
+    const status = runText(await fake.runTool('evidence_status', { missionId }))
+    assert.match(status, /仓库声明了结构规范/)
+    assert.match(status, /requireStandardsGate=未配置/)
+    assert.match(status, /❌ 规范门禁/)
+
+    const blocked = runText(await fake.runTool('mission_complete', { missionId }))
+    assert.match(blocked, /不能交付/)
+    assert.match(blocked, /❌ 规范门禁/)
+    assert.match(blocked, /standards_check/)
+    assert.match(blocked, /quality_gate_run/)
+    assert.equal(store.read(missionId)?.status, 'spec-approved', '拒绝时 mission 状态不变')
+    assert.equal(store.readReceipts(missionId).length, 0, '拒绝时不签发回执')
+
+    // (f) 被要求且 PASS 且新鲜 → 通过
+    await sleep(5)
+    recordStandardsGate(store, missionId)
+    const delivered = await fake.runTool('mission_complete', { missionId })
+    const text = runText(delivered)
+    assert.match(text, /✅ mission .* 已交付/, text)
+    assert.equal(store.read(missionId)?.status, 'delivered')
+    assert.equal(store.readReceipts(missionId).length, 1)
+})
+
+test('TC-6202 显式 requireStandardsGate=false：不要求，记录人工豁免 (AC-001)', async () => {
+    const cwd = tempWorkspace('evidence-standards-tc6202-')
+    writeStandardsFile(cwd)
+    const fake = createFakeHost({ cwd })
+    apply(fake.ctx as never, { logFile: path.join(cwd, 'evidence-gate.log'), requireStandardsGate: false })
+    const store = new MissionStoreRegistry().for(cwd)
+    const missionId = seedMission(store, cwd, { title: '显式豁免' })
+    await readyToDeliver(fake, store, missionId)
+
+    const status = runText(await fake.runTool('evidence_status', { missionId }))
+    assert.match(status, /✅ 规范门禁（显式 requireStandardsGate=false：人工豁免/)
+
+    const delivered = runText(await fake.runTool('mission_complete', { missionId }))
+    assert.match(delivered, /已交付/, delivered)
+    assert.match(delivered, /规范门禁人工豁免已留痕/)
+    const manual = store.readEvidence(missionId).find((row) => row.kind === 'manual')
+    assert.ok(manual !== undefined, '豁免必须写成 manual 证据（不得静默）')
+    assert.match(manual.summary, /规范门禁人工豁免/)
+    assert.equal((manual.data as { standardsExemption?: boolean } | undefined)?.standardsExemption, true)
+    const receipt = store.readReceipts(missionId).at(-1)
+    assert.equal(receipt?.evidenceIds.includes(manual.id), true, '回执必须绑定豁免证据')
+})
+
+test('TC-6202b 项目级 requireStandardsGate=false 同样生效并记录豁免 (AC-001)', async () => {
+    const cwd = tempWorkspace('evidence-standards-tc6202b-')
+    writeStandardsFile(cwd)
+    writeProjectConfig(cwd, { requireStandardsGate: false })
+    const fake = createFakeHost({ cwd })
+    apply(fake.ctx as never, { logFile: path.join(cwd, 'evidence-gate.log') })
+    const store = new MissionStoreRegistry().for(cwd)
+    const missionId = seedMission(store, cwd, { title: '项目级豁免' })
+    await readyToDeliver(fake, store, missionId)
+
+    const delivered = runText(await fake.runTool('mission_complete', { missionId }))
+    assert.match(delivered, /已交付/, delivered)
+    assert.match(delivered, /requireStandardsGate=false/)
+    assert.equal(store.readEvidence(missionId).some((row) => row.kind === 'manual'), true)
+})
+
+test('TC-6203 有 standards.json 但插件未挂载：拒绝并给出两条路 (AC-003)', async () => {
+    const cwd = tempWorkspace('evidence-standards-tc6203-')
+    // 真机 gateway 的布局：命名空间根下的 standards.json
+    writeStandardsFile(cwd, path.join('.dsh', 'engineering-suite', 'standards.json'))
+    const fake = createFakeHost({ cwd })
+    apply(fake.ctx as never, { logFile: path.join(cwd, 'evidence-gate.log') })
+    const store = new MissionStoreRegistry().for(cwd)
+    const missionId = seedMission(store, cwd, { title: '插件未挂载' })
+    await readyToDeliver(fake, store, missionId)
+
+    const blocked = runText(await fake.runTool('mission_complete', { missionId }))
+    assert.match(blocked, /❌ 规范门禁/)
+    assert.match(blocked, /仓库声明了结构规范/)
+    assert.match(blocked, /未挂载/)
+    assert.match(blocked, /dsh-standards-gate/)
+    assert.match(blocked, /requireStandardsGate/)
+    assert.match(blocked, /豁免/)
+    assert.equal(store.read(missionId)?.status, 'spec-approved')
+    assert.equal(store.readReceipts(missionId).length, 0)
+    assert.equal(store.readEvidence(missionId).some((row) => row.kind === 'manual'), false, '未挂载不得静默写成豁免')
+})
+
+test('TC-6204 显式 true 被要求但 gate 不新鲜：拒绝并说明需重跑 (AC-002, (d))', async () => {
+    const cwd = tempWorkspace('evidence-standards-tc6204-')
+    const fake = createFakeHost({ cwd })
+    // 显式 true：即使仓库没有 standards.json，也必须要求 standards 门禁（(d)）。
+    apply(fake.ctx as never, { logFile: path.join(cwd, 'evidence-gate.log'), requireStandardsGate: true })
+    mountStandardsGate(fake)
+    const store = new MissionStoreRegistry().for(cwd)
+    const missionId = seedMission(store, cwd, { title: '门禁陈旧' })
+    recordStandardsGate(store, missionId)
+    await sleep(5)
+    await recordProof(fake, missionId)
+    await sleep(5)
+    recordGate(store, missionId)
+
+    const blocked = runText(await fake.runTool('mission_complete', { missionId }))
+    assert.match(blocked, /❌ 规范门禁/)
+    assert.match(blocked, /早于最新证据/)
+    assert.match(blocked, /standards_check/)
+    assert.match(blocked, /重跑/)
+    assert.equal(store.readReceipts(missionId).length, 0)
+})
+
+test('TC-6205 无配置 + 无 standards.json：不要求 standards（现状不变）(AC-001)', async () => {
+    const cwd = tempWorkspace('evidence-standards-tc6205-')
+    const fake = createFakeHost({ cwd })
+    apply(fake.ctx as never, { logFile: path.join(cwd, 'evidence-gate.log') })
+    const store = new MissionStoreRegistry().for(cwd)
+    const missionId = seedMission(store, cwd, { title: '没有规范声明' })
+    await readyToDeliver(fake, store, missionId)
+
+    const status = runText(await fake.runTool('evidence_status', { missionId }))
+    assert.doesNotMatch(status, /规范门禁/)
+    assert.match(status, /requireStandardsGate=未配置/)
+    const delivered = await fake.runTool('mission_complete', { missionId })
+    assert.match(runText(delivered), /已交付/)
+    assert.equal(store.readEvidence(missionId).some((row) => row.kind === 'manual'), false)
+})
+
+test('standards 声明按 standards-gate 规则定位：显式 standardsFile 也生效 (AC-001)', async () => {
+    const cwd = tempWorkspace('evidence-standards-file-')
+    // 显式 standardsFile 在仓库自己的 .dsh/standards-gate.json 里声明
+    const projectFile = path.join(cwd, '.dsh', 'standards-gate.json')
+    fs.mkdirSync(path.dirname(projectFile), { recursive: true })
+    fs.writeFileSync(projectFile, JSON.stringify({ standardsFile: 'config/standards.json' }))
+    writeStandardsFile(cwd, path.join('config', 'standards.json'))
+    clearProjectConfigCache()
+    const fake = createFakeHost({ cwd })
+    apply(fake.ctx as never, { logFile: path.join(cwd, 'evidence-gate.log') })
+    mountStandardsGate(fake)
+    const store = new MissionStoreRegistry().for(cwd)
+    const missionId = seedMission(store, cwd, { title: '显式 standardsFile' })
+    await readyToDeliver(fake, store, missionId)
+
+    const blocked = runText(await fake.runTool('mission_complete', { missionId }))
+    assert.match(blocked, /❌ 规范门禁/)
+    assert.match(blocked, /config\/standards\.json/)
+    assert.match(blocked, /自动要求/)
+})

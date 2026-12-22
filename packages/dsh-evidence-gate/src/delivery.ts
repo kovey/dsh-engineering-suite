@@ -11,19 +11,19 @@
  */
 
 import {
-    describeFingerprint,
     formatTime,
     gitFingerprint,
     type EvidenceRecord,
     type GateRecord,
     type GitFingerprint,
-    type JsonValue,
     type MissionRecord,
     type MissionStore,
     type Receipt,
 } from 'dsh-eng-core'
 import type { EvidenceGateConfig } from './config.js'
 import { evidenceShortfall } from './evidence.js'
+import { cleanTreeChecks, qualityGateChecks } from './gate-checks.js'
+import { recordStandardsExemption, standardsChecks, type StandardsDecision } from './standards.js'
 
 /** The issuer recorded on receipts and override rows (equals the plugin name). */
 export const ISSUER = 'dsh-evidence-gate'
@@ -68,6 +68,8 @@ export interface DeliveryEvaluation {
     newestProof?: EvidenceRecord
     /** Captured at evaluation time (used by `requireCleanTree`). */
     fingerprint: GitFingerprint
+    /** The three-state standards decision (explicit true/false, or auto from standards.json). */
+    standards: StandardsDecision
 }
 
 /** Result of applying `force` to a failed evaluation. */
@@ -97,12 +99,6 @@ function newestOf(rows: readonly EvidenceRecord[]): EvidenceRecord | undefined {
 }
 
 /** `data.gateId` of a `kind: 'gate'` ledger row, when it carries one. */
-function gateIdOf(row: EvidenceRecord): string | undefined {
-    const data = row.data
-    if (typeof data !== 'object' || data === null || Array.isArray(data)) return undefined
-    const id = (data as Record<string, JsonValue>)['gateId']
-    return typeof id === 'string' && id !== '' ? id : undefined
-}
 
 /** One ledger row the checklist refused to count, with the reason (Chinese). */
 interface ProofRejection {
@@ -135,6 +131,8 @@ export function evaluateDelivery(input: {
     config: EvidenceGateConfig
     cwd: string
     now?: number
+    /** Whether the standards plugin is mounted (`tools.get('standards_check')`). */
+    standardsGateMounted?: boolean
 }): DeliveryEvaluation {
     const { store, mission, config, cwd } = input
     const now = input.now ?? Date.now()
@@ -173,163 +171,24 @@ export function evaluateDelivery(input: {
     })
 
     // 1b. Code standards — a SEPARATE axis from "the commands passed".
-    //     Structural debt does not fail a build, yet it is what makes a codebase
-    //     unmaintainable, so a host that adopted standards can require a PASS
-    //     from this round of the code. Opt-in, and refused when the plugin is not
-    //     even mounted rather than silently satisfied.
-    const standardsGate = store.lastGate(mission.id, { source: config.standardsGateSource })
-    if (config.requireStandardsGate) {
-        // Freshness is measured against the newest COMMAND/TEST evidence — the
-        // same baseline the quality gate uses. Two details are deliberate:
-        //  * gate ledger rows are excluded: every gate writes a `kind: gate`
-        //    evidence row whose timestamp is a hair LATER than the gate record, so
-        //    counting them made every standards gate look stale by a millisecond;
-        //  * a same-millisecond tie counts as stale (fail closed), matching
-        //    `gate-stale`: a verdict that cannot be shown to cover the evidence
-        //    must not be trusted to cover it.
-        const codeProofs = evidence.filter((row) => row.kind === 'command' || row.kind === 'test')
-        const newestProofAt = codeProofs.reduce((newest, row) => (row.recordedAt > newest ? row.recordedAt : newest), 0)
-        const hasProof = codeProofs.length > 0
-        const fresh =
-            standardsGate !== undefined && (!hasProof || standardsGate.checkedAt > newestProofAt)
-        // Forgery: a gate RECORD is not evidence. The quality gate has always
-        // required a `kind: 'gate'` ledger row with a matching `data.gateId`, so a
-        // hand-written `gates/GATE-….json` is refused. An audit showed the
-        // standards axis accepted exactly that trick, so it gets the same check.
-        const standardsRow =
-            standardsGate === undefined ? undefined : evidence.find((row) => row.kind === 'gate' && gateIdOf(row) === standardsGate.id)
-        const forged = standardsGate !== undefined && standardsRow === undefined
-        checks.push({
-            id: 'standards',
-            ok: standardsGate?.state === 'PASS' && fresh && !forged,
-            label: `规范门禁 PASS（source=${config.standardsGateSource}，且晚于最新改动）`,
-            detail:
-                forged
-                    ? `gates/${standardsGate?.id}.json 在证据台账里没有对应的 gate 证据行（data.gateId=${standardsGate?.id}）：手工写入的 gates/*.json 视为伪造，拒绝交付`
-                    : standardsGate === undefined
-                    ? `没有任何来自 ${config.standardsGateSource} 的门禁记录：调用 standards_check`
-                    : standardsGate.state !== 'PASS'
-                      ? `${standardsGate.id} 是 ${standardsGate.state}：${standardsGate.reason}`
-                      : !fresh
-                        ? standardsGate.checkedAt === newestProofAt
-                          ? `${standardsGate.id} 与最新 command/test 证据记录在同一毫秒（${formatTime(newestProofAt)}）：无法证明它覆盖了该证据，按陈旧处理（fail closed）`
-                          : `${standardsGate.id} PASS 于 ${formatTime(standardsGate.checkedAt)}，早于最新证据（${formatTime(newestProofAt)}）：这是上一轮代码的结论`
-                        : `${standardsGate.id} PASS @ ${formatTime(standardsGate.checkedAt)}`,
-            fix: 'standards_check',
-        })
-    }
+    //     Tri-state (see standards.ts): explicit true/false wins; when omitted a
+    //     repository that declares standards gets the gate automatically, and a
+    //     missing plugin is refused instead of silently passing.
+    const standards = standardsChecks({
+        store,
+        missionId: mission.id,
+        evidence,
+        config,
+        mounted: input.standardsGateMounted ?? true,
+    })
+    checks.push(...standards.checks)
 
     // 2. The quality gate: exists, is a PASS, is complete, is genuine, is not
-    //    stale, is not too old.
+    //    stale, is not too old (see gate-checks.ts).
     const gate = store.lastGate(mission.id, { source: config.gateSource })
     const proofs = evidence.filter((row) => row.kind === 'command' || row.kind === 'test')
     const newestProof = newestOf(proofs)
-    if (gate === undefined) {
-        checks.push({
-            id: 'gate',
-            ok: !config.requireGate,
-            label: config.requireGate
-                ? `质量门禁已运行（source=${config.gateSource}）`
-                : '质量门禁（requireGate=false：不校验，仍展示最新记录）',
-            detail: config.requireGate
-                ? `没有任何来自 ${config.gateSource} 的门禁记录：没有确定性裁决就没有交付依据`
-                : `没有来自 ${config.gateSource} 的门禁记录（宿主已声明不要求门禁）`,
-            fix: 'quality_gate_run',
-        })
-    } else {
-        checks.push({
-            id: 'gate',
-            ok: true,
-            label: `质量门禁已运行（source=${config.gateSource}）`,
-            detail: `${gate.id} @ ${formatTime(gate.checkedAt)}（${gate.results.length} 条命令）`,
-            fix: 'quality_gate_run',
-        })
-        const passed = gate.state === 'PASS'
-        if (config.requireGate) {
-            checks.push({
-                id: 'gate-state',
-                ok: passed,
-                label: '门禁裁决为 PASS（WARN/BLOCK 不放行）',
-                detail: `最新裁决 ${gate.state}：${gate.reason}`,
-                fix: 'quality_gate_run（修复后重跑，直到 PASS）',
-            })
-        }
-        // The three integrity checks apply whenever a gate exists: the receipt
-        // cites it as the verdict it depends on, so a partial or hand-written
-        // gate may never authorize a delivery.
-        const scope = gate.scope
-        const scopeFull = scope !== undefined && scope.full === true
-        let scopeDetail: string
-        if (scope === undefined) {
-            scopeDetail =
-                '门禁只覆盖了部分命令（scope.full=false），请重跑完整门禁（该记录没有 scope 字段，旧记录一律不视为“完整覆盖”）'
-        } else if (scopeFull) {
-            scopeDetail = `门禁执行了全部 ${scope.total} 条宿主命令（${scope.selected.join(', ') || '—'}）`
-        } else {
-            scopeDetail = `门禁只覆盖了部分命令（scope.full=false），请重跑完整门禁（已执行 ${scope.selected.length}/${scope.total} 条：${scope.selected.join(', ') || '无'}）`
-        }
-        checks.push({
-            id: 'gate-scope',
-            ok: scopeFull,
-            label: '门禁覆盖了全部宿主命令（gate.scope.full=true）',
-            detail: scopeDetail,
-            fix: 'quality_gate_run（不加命令过滤，跑完整门禁）',
-        })
-        checks.push({
-            id: 'gate-results',
-            ok: gate.results.length > 0,
-            label: '门禁真的执行了命令（gate.results.length > 0）',
-            detail:
-                gate.results.length > 0
-                    ? `${gate.results.length} 条命令：${gate.results.map((result) => `${result.id}=${result.exitCode ?? 'null'}`).join(', ')}`
-                    : '门禁裁决 PASS 但 results 为空：没有验证任何命令的 PASS 不是证据',
-            fix: 'quality_gate_run',
-        })
-        const gateRow = evidence.find((row) => row.kind === 'gate' && gateIdOf(row) === gate.id)
-        checks.push({
-            id: 'gate-ledger',
-            ok: gateRow !== undefined,
-            label: '门禁裁决在证据台账中有对应记录（kind=gate 且 data.gateId 匹配）',
-            detail:
-                gateRow === undefined
-                    ? `gates/${gate.id}.json 在证据台账里没有对应的 gate 证据行（data.gateId=${gate.id}）：手工写入的 gates/*.json 没有质量门禁的落盘记录，视为伪造，拒绝交付`
-                    : `台账行 ${gateRow.id} 对应 ${gate.id}（${gateRow.recordedBy} @ ${formatTime(gateRow.recordedAt)}）`,
-            fix: 'quality_gate_run（让质量门禁自己写裁决记录，不要手工写 gates/*.json）',
-        })
-        if (config.requireGate) {
-            // `<=`: a gate recorded in the *same millisecond* as the newest
-            // proof cannot be shown to have covered it, so the tie is stale
-            // (fail closed). A strict `<` would let it look fresh.
-            const tie = newestProof !== undefined && gate.checkedAt === newestProof.recordedAt
-            const stale = newestProof !== undefined && gate.checkedAt <= newestProof.recordedAt
-            checks.push({
-                id: 'gate-stale',
-                ok: !stale,
-                label: '门禁不早于最新 command/test 证据（门禁覆盖当前证据）',
-                detail:
-                    newestProof === undefined
-                        ? '还没有 command/test 证据，门禁之后没有出现新证据'
-                        : tie
-                          ? `门禁与最新证据 ${newestProof.id} 记录在同一毫秒（${formatTime(newestProof.recordedAt)}）：无法证明门禁覆盖了该证据，按陈旧处理（fail closed）`
-                          : stale
-                            ? `门禁 ${formatTime(gate.checkedAt)} 早于最新证据 ${newestProof.id}（${formatTime(newestProof.recordedAt)}）：证据不确定，门禁裁决不再覆盖它`
-                            : `门禁 ${formatTime(gate.checkedAt)} 晚于最新证据 ${newestProof.id}（${formatTime(newestProof.recordedAt)}）`,
-                fix: 'quality_gate_run（重跑门禁，使其覆盖最新证据）',
-            })
-            if (config.maxGateAgeMinutes > 0) {
-                const ageMs = now - gate.checkedAt
-                const limitMs = config.maxGateAgeMinutes * 60_000
-                const tooOld = ageMs > limitMs
-                checks.push({
-                    id: 'gate-age',
-                    ok: !tooOld,
-                    label: `门禁年龄未超过 ${config.maxGateAgeMinutes} 分钟（maxGateAgeMinutes）`,
-                    detail: `门禁运行于 ${formatTime(gate.checkedAt)}（${Math.round(ageMs / 60_000)} 分钟前）`,
-                    fix: 'quality_gate_run',
-                })
-            }
-        }
-    }
+    checks.push(...qualityGateChecks({ evidence, gate, config, newestProof, now }))
 
     // 3. Every configured evidence kind must be satisfied by a *successful* row.
     const usableKinds: string[] = []
@@ -367,31 +226,7 @@ export function evaluateDelivery(input: {
     })
 
     // 4. The tree must still be the one the gate observed.
-    if (config.requireCleanTree) {
-        if (gate === undefined) {
-            // Nothing was observed, so there is nothing to compare: the missing
-            // gate (or `requireGate=false`) already decides this delivery. Be
-            // explicit rather than implying a verification that never happened.
-            checks.push({
-                id: 'clean-tree',
-                ok: true,
-                unverified: true,
-                label: '工作区与门禁观测时的指纹一致（requireCleanTree=true）',
-                detail: '无法核对（没有门禁记录可比对）：本次交付不绑定任何门禁观测的工作区状态',
-                fix: 'quality_gate_run（先跑门禁，交付才能绑定它观测到的工作区状态）',
-            })
-        } else {
-            const verdict = compareTree(fingerprint, gate.fingerprint)
-            checks.push({
-                id: 'clean-tree',
-                ok: verdict.ok,
-                ...(verdict.unverified === true ? { unverified: true } : {}),
-                label: '工作区与门禁观测时的指纹一致（requireCleanTree=true）',
-                detail: verdict.detail,
-                fix: 'quality_gate_run（清理/提交工作区后重跑门禁）',
-            })
-        }
-    }
+    if (config.requireCleanTree) checks.push(...cleanTreeChecks(fingerprint, gate))
 
     const failures = checks.filter((check) => !check.ok)
     return {
@@ -404,45 +239,7 @@ export function evaluateDelivery(input: {
         missingKinds,
         ...(newestProof === undefined ? {} : { newestProof }),
         fingerprint,
-    }
-}
-
-/**
- * Whether the current tree is dirtier (or simply different) than the observed one.
- * @returns `ok: false` when the tree changed, `unverified: true` when both
- *   sides are not git repositories (the delivery proceeds, but nothing was
- *   actually compared).
- */
-function compareTree(
-    current: GitFingerprint,
-    observed: GitFingerprint | undefined,
-): { ok: boolean; unverified?: boolean; detail: string } {
-    if (observed === undefined) {
-        return {
-            ok: false,
-            detail: '门禁记录没有工作区指纹，无法验证工作区是否变更（fail closed）',
-        }
-    }
-    if (!observed.isRepo && !current.isRepo) {
-        return {
-            ok: true,
-            unverified: true,
-            detail:
-                '无法核对（非 git 工作区）：门禁与当前工作区都不是 git 仓库，本次交付只核对了证据台账与门禁，未核对工作区指纹',
-        }
-    }
-    if (observed.isRepo !== current.isRepo) {
-        return {
-            ok: false,
-            detail: `工作区类型已变化：门禁观测 ${describeFingerprint(observed)}，当前 ${describeFingerprint(current)}`,
-        }
-    }
-    const dirtier = current.changedFiles > observed.changedFiles || current.diffDigest !== observed.diffDigest
-    return {
-        ok: !dirtier,
-        detail: dirtier
-            ? `当前 ${describeFingerprint(current)} ≠ 门禁观测 ${describeFingerprint(observed)}`
-            : `当前 ${describeFingerprint(current)} 与门禁观测一致`,
+        standards: standards.decision,
     }
 }
 
@@ -506,6 +303,9 @@ export function finalizeDelivery(input: {
             },
         })
     }
+    // An explicit `requireStandardsGate=false` is a human waiver: record it as
+    // evidence before the receipt so the receipt binds it (never silent).
+    recordStandardsExemption(store, mission.id, evaluation.standards, evaluation.gate?.fingerprint)
     const evidenceIds = store.readEvidence(mission.id).map((row) => row.id)
     // The receipt binds the fingerprint the gate observed (what was verified);
     // a workspace without a gate observation binds the (trail-excluded)

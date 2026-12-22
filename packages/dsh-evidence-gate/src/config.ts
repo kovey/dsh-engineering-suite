@@ -27,14 +27,14 @@ export interface EvidenceGateConfig {
     /** Require a `PASS` gate record before a mission may be delivered. */
     requireGate: boolean
     /**
-     * Require a PASS from the code-standards gate as well.
-     *
-     * Structural quality is a separate concern from "the commands passed", so it
-     * gets its own check rather than being folded into `gateSource`. Opt-in: a
-     * repository that has not adopted code standards must still be able to
-     * deliver (it simply stays ungated on this axis).
+     * Three-state rule for the code-standards gate (`standards.ts`):
+     * `true` requires a PASS from the standards gate; `false` is an explicit
+     * human waiver (recorded as manual evidence, never silent); omitted means
+     * "auto" — required when the repository declares standards (`standards.json`).
+     * A repository that declares standards must not deliver without the gate
+     * (the gateway case: standards.json present, key never configured).
      */
-    requireStandardsGate: boolean
+    requireStandardsGate?: boolean
     /** Which plugin's gate records satisfy {@link requireStandardsGate}. */
     standardsGateSource: string
     /** Plugin id whose gate records count as the delivery gate. */
@@ -307,11 +307,11 @@ function has(raw: Record<string, unknown>, key: string): boolean {
     return Object.prototype.hasOwnProperty.call(raw, key)
 }
 
-/** Read a boolean override; a wrong type is a problem and keeps the profile value. */
-function readBool(sink: ProblemSink, raw: Record<string, unknown>, key: string, fallback: boolean): boolean {
+/** Read a boolean override (or an optional tri-state one); a wrong type keeps the profile value. */
+function readBool<T extends boolean | undefined>(sink: ProblemSink, raw: Record<string, unknown>, key: string, fallback: T): T {
     if (!has(raw, key)) return fallback
     const value = raw[key]
-    if (typeof value === 'boolean') return value
+    if (typeof value === 'boolean') return value as T
     problem(sink, `${key} 必须是布尔值（收到 ${describeValue(value)}），已忽略该项目级取值（继续使用 profile 配置）`)
     return fallback
 }
@@ -567,8 +567,8 @@ export function resolveConfig(input: unknown): EvidenceGateConfig {
             ...(missionsDir === undefined ? {} : { missionsDir }),
         },
         requireGate: bool(raw['requireGate'], true),
-        // Opt-in: a repository that never adopted standards must still deliver.
-        requireStandardsGate: bool(raw['requireStandardsGate'], false),
+        // Tri-state: explicit true/false wins; omitted (undefined) = auto when standards.json exists.
+        ...(typeof raw['requireStandardsGate'] === 'boolean' ? { requireStandardsGate: raw['requireStandardsGate'] } : {}),
         standardsGateSource: str(raw['standardsGateSource'], 'dsh-standards-gate'),
         gateSource: str(raw['gateSource'], DEFAULT_GATE_SOURCE),
         requiredEvidenceKinds: kindList(raw['requiredEvidenceKinds'], DEFAULT_REQUIRED_EVIDENCE_KINDS),

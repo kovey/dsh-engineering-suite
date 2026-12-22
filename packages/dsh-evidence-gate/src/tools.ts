@@ -58,20 +58,20 @@ import {
     renderReleaseStatus,
     renderReleaseStatusUnknown,
 } from './report.js'
-
 const TEXT_OUTPUT = { type: 'string' } as const
 
 /** Everything the tools close over. */
 export interface ToolDeps extends KnowledgeBaseSyncDeps {
     /**
      * Effective config for one workspace: the profile configuration overlaid
-     * with that workspace's `.dsh/evidence-gate.json` (see
-     * `resolveEffectiveConfig`). The profile stays the ceiling.
+     * with `.dsh/evidence-gate.json` (`resolveEffectiveConfig`). Profile stays the ceiling.
      */
     configFor: (cwd: string) => EffectiveEvidenceGateConfig
     stores: MissionStoreRegistry
     /** The approval seam, read at call time (`ctx.get('approval')`). */
     approval?: () => ApprovalLike | undefined
+    /** Whether the standards plugin is mounted (`tools.get('standards_check')`). */
+    standardsGateMounted?: () => boolean
 }
 
 interface RecordArgs {
@@ -264,7 +264,7 @@ export function registerTools(
                 const effective = deps.configFor(cwd)
                 const mission = resolve(store, agent, args.missionId)
                 if (mission === undefined) return renderNoMission(args.missionId)
-                const evaluation = evaluateDelivery({ store, mission, config: effective.config, cwd })
+                const evaluation = evaluateDelivery({ store, mission, config: effective.config, cwd, standardsGateMounted: deps.standardsGateMounted?.() === true })
                 return renderOverview({
                     mission,
                     evaluation,
@@ -304,7 +304,7 @@ export function registerTools(
                 const issued = receipts[receipts.length - 1]
                 if (issued !== undefined) return renderAlreadyDelivered(mission, issued)
 
-                const evaluation = evaluateDelivery({ store, mission, config, cwd })
+                const evaluation = evaluateDelivery({ store, mission, config, cwd, standardsGateMounted: deps.standardsGateMounted?.() === true })
                 // The host decides whether the override exists at all: with the
                 // default `allowForceOverride: false`, `force` is not honoured.
                 const forceRequested = args.force === true && config.allowForceOverride

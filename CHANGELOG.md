@@ -1,3 +1,38 @@
+## [未发布]
+
+### 修复 · 仓库声明了结构规范（standards.json）却可以整个跳过 standards 门禁完成交付（`dsh-evidence-gate` / 真机 gateway 案例）
+
+真机缺陷：`golang/gateway`（真机项目）有 `.dsh/engineering-suite/standards.json`
+（`maxFileLines: 400` 等）与 1446 行的 `internal/server/server.go`（无基线，全部违规算新增），
+但 `quality-gate.json` 只有 `go test ./...` + `go vet ./...`，且 `requireStandardsGate` 未配置。
+旧实现把它解析成布尔默认 `false` → 交付流水线从未调用 `standards_check`，`mission_complete` 也不要求
+standards 门禁，结构规范被整个绕过。
+
+- **三态判定（AC-001）**：`requireStandardsGate` 改为三态（`packages/dsh-evidence-gate/src/config.ts`
+  `requireStandardsGate?: boolean`；`standards.ts:decideStandards`）。显式 `true` → 要求；显式 `false` →
+  不要求但**必须记录人工豁免**（`finalizeDelivery` 先写一条 `manual` 证据、回执绑定它、交付报告写明
+  "规范门禁人工豁免已留痕"，不得静默）；**未写**且仓库有 standards 声明 → **自动要求**本轮 standards
+  门禁 `PASS`；未写且无声明 → 不要求（现状不变）。
+- **standards.json 的发现（AC-001）**：复用 `dsh-eng-core` 的 `projectArtifactOf(layout, <repo>/standards-gate.json,
+  'standardsFile', 'standards.json')`——仓库显式 `standardsFile` 优先，否则布局根的
+  `.dsh/standards.json` / `.dsh/engineering-suite/standards.json`（与 standards-gate、doctor、conformance、
+  suite-doctor 同一条解析规则，未新写第二套路径规则）。
+- **被要求时的检查（AC-002）**：沿用 PASS + 晚于最新 command/test 证据（同毫秒算陈旧）+ `kind=gate` 台账行
+  防伪造；缺任一 → 拒绝清单点名 `standards`，下一步为 `standards_check` → 重跑 `quality_gate_run` →
+  `mission_complete`。
+- **插件未挂载（AC-003）**：`tools.get('standards_check')` 探测不到且仓库有 `standards.json` → 拒绝交付，
+  文案给出两条路：挂载 `dsh-standards-gate`，或由人在项目配置显式 `requireStandardsGate=false` 豁免。
+- **测试（AC-004）**：`packages/dsh-evidence-gate/test/evidence-gate.test.ts` 新增 TC-6201..TC-6205
+  （无配置+有 standards.json 自动要求并拒绝 / PASS 且新鲜后通过、显式 false 记录豁免、项目级 false 豁免、
+  插件未挂载两条路、显式 true 且门禁陈旧、无配置+无 standards.json 不要求）与显式 `standardsFile` 定位用例；
+  既有 61 条断言零改动全过（68/68）。
+- **文档（AC-004）**：`docs/ARCHITECTURE.md` 新增 §5.7.2（三态规则、为什么默认自动要求 + gateway 案例、
+  fail-closed 三条、未挂载两条路），§5.2 配置表补充 `requireStandardsGate` / `standardsGateSource`；
+  证据门禁提示词章节同步生效值与豁免留痕说明。
+- **回归（AC-004）**：`bash scripts/verify.sh --quiet` → exit 0；`bash scripts/standards-check.sh --quiet` → PASS。
+  行为变化仅限交付侧 standards 轴：`dsh-evidence-gate` 的既有用例（含原显式 `requireStandardsGate: true`
+  的 adopted/forgery 用例）断言未改。
+
 ## [0.9.9] — 2026-12-17
 
 ### 修复 · 授权解析兼容 `dsh-chat-interaction` 0.4.2 的包装回复：真机上「所有会话被判未授权」的根因（`packages/dsh-eng-core`）
