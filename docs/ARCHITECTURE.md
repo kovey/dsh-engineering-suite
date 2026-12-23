@@ -590,6 +590,17 @@ helper；已知边界：宿主若只在 profile 里给 `dsh-standards-gate` 配�
 `.dsh/standards-gate.json`，跨插件看不到那份 profile，此时按布局根默认位置探测（需要时由人在仓库项目配置里
 写同样的 `standardsFile`，或显式 `requireStandardsGate: true`）。
 
+**自检同步（`dsh-eng-core` 的 `doctor`）**：`checkWorkspace` 的 `deliver.standards-consistency` 检查
+（判定在 `packages/dsh-eng-core/src/standards-consistency.ts`，`suite_status` 消费的同一份报告）按**同一条
+三态规则**报告，并同样复用 `loadProjectConfig` / `projectArtifactOf` 定位 `standardsFile`（不另写路径规则）：
+未配置 + 有声明 → `ok`，detail 写明
+"未显式配置，但仓库声明了结构规范：交付会自动要求最新一条 standards 门禁 PASS"；未配置 + 无声明 → `ok`
+（"仓库未声明结构规范，不要求规范门禁"）；显式 `true` → 维持现状（无声明则 `missing` + fix）；显式 `false`
+→ `partial`（`recommended`），detail 写明"已显式豁免：交付时不会要求 standards 门禁，但会留下一条例外证据
+（manual 豁免留痕）"——不再用旧的中性 `ok`"未要求规范门禁"掩盖豁免行为；`.dsh/evidence-gate.json` 读不出来
+时是 `unknown`（§5.13 约束 1：读不到就不说 ok）。自检与交付侧读同一份声明、同一套三态，避免"自检说未要求、
+交付却自动要求"的误导。
+
 被要求时沿用既有三条（与质量门禁同一套 fail-closed 标准）：
 
 1. 最新一条 `source: dsh-standards-gate` 的裁决是 `PASS`；

@@ -33,6 +33,35 @@ standards 门禁，结构规范被整个绕过。
   行为变化仅限交付侧 standards 轴：`dsh-evidence-gate` 的既有用例（含原显式 `requireStandardsGate: true`
   的 adopted/forgery 用例）断言未改。
 
+### 修复 · doctor 自检同步 standards 门禁三态语义（`dsh-eng-core`）
+
+`suite_status` / `doctor` 的 `deliver.standards-consistency` 检查还停在旧语义
+（`evidence.value?.['requireStandardsGate'] === true`），未配置时一律报"未要求规范门禁
+（requireStandardsGate=false）"——与上一刀之后的真实交付行为矛盾：仓库声明了 `standards.json` 时交付会
+**自动要求** standards 门禁 PASS，自检却告诉用户没要求。
+
+- **三态判定（AC-001/AC-002）**：`deliver.standards-consistency` 改为读三态（与
+  `dsh-evidence-gate/src/standards.ts:decideStandards` 对齐），判定落在新模块
+  `packages/dsh-eng-core/src/standards-consistency.ts`（`doctor.ts` 只调用它：`doctor.ts` 与 `checkWorkspace`
+  的长度已在规范基线里，继续堆在 `doctor.ts` 会触发 standards 门禁的"恶化"；抽出来反而让两者都回到基线内）：
+  - 未配置 + 仓库有 standards 声明 → `ok`：`未显式配置，但仓库声明了结构规范：交付会自动要求最新一条 standards 门禁 PASS（<路径>）`；
+  - 未配置 + 无声明 → `ok`：`仓库未声明结构规范，不要求规范门禁`；
+  - 显式 `true` → 维持现状（有声明 `ok`，无声明 `missing` + `required` + fix）；
+  - 显式 `false` → `partial`（`recommended`）：`已显式豁免（requireStandardsGate=false）：交付时不会要求
+    standards 门禁，但会留下一条例外证据（manual 豁免留痕）`（有声明时补路径并说明豁免会写进交付报告），
+    不再把人工豁免报成中性的 `ok`；
+  - `.dsh/evidence-gate.json` 读不出来 → `unknown`（§5.13 约束 1：读不到就不说 ok）。
+- **声明解析（AC-001）**：复用既有 helper，不新写路径规则——doctor 里 build 段已有的
+  `readProjectConfig(layout, 'standards-gate')` + `projectArtifactOf(layout, value, 'standardsFile', 'standards.json')`
+  （`standardsFile` 优先，否则布局根 `.dsh/standards.json` / `.dsh/engineering-suite/standards.json`），
+  与 `dsh-standards-gate`、`dsh-evidence-gate`、`conformance` 读的是同一套。
+- **测试（AC-003）**：`packages/dsh-eng-core/test/doctor.test.ts` 新增 TC-6301（未配置+有声明→自动要求）、
+  TC-6302（显式 false→`partial` 且写明 manual 豁免留痕）、TC-6304（未配置+无声明→不要求；配置不可读→unknown）、
+  TC-6305（显式 `standardsFile` 指向非默认路径存在→自动要求；指到缺失文件时默认位置不算声明）；
+  既有"显式 true 无声明 → missing"用例即 TC-6303，仅加编号与 `severity`/`fix` 断言（原断言未改、未删）。
+- **文档（AC-003）**：`docs/ARCHITECTURE.md` §5.7.2 补充"自检同步（`dsh-eng-core` 的 `doctor`）"一段，
+  写明三态文案、同一套声明解析与 `unknown` 分支。
+
 ## [0.9.9] — 2026-12-17
 
 ### 修复 · 授权解析兼容 `dsh-chat-interaction` 0.4.2 的包装回复：真机上「所有会话被判未授权」的根因（`packages/dsh-eng-core`）

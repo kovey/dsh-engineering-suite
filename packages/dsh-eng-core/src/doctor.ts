@@ -36,6 +36,7 @@ import { archiveFootprint } from './archive.js'
 import { mandateState, policyDifferences, policyFingerprint, readPolicySnapshot, type PolicyChange } from './mandate.js'
 import { MissionStore } from './mission.js'
 import { projectArtifactOf, projectConfigFile } from './project-config.js'
+import { standardsConsistencyCheck } from './standards-consistency.js'
 import { recognizeTestCommand, testCommandLabel } from './test-commands.js'
 import { resolveLayout, isInside, resolvePath, type Layout } from './paths.js'
 import type { MissionRecord } from './types.js'
@@ -934,20 +935,10 @@ export function checkWorkspace(options: DoctorOptions): DoctorReport {
             (kinds.length > 0 ? `必填：${kinds.map((kind) => String(kind)).join(', ')}` : '未配置：若宿主 profile 也没配，交付只要求"有回执"而不要求证据类型'),
         ...(kinds.length > 0 ? {} : { fix: '在 .dsh/evidence-gate.json 写 requiredEvidenceKinds（例如 ["command","test"]）' }),
     })
-    const requireStandards = evidence.value?.['requireStandardsGate'] === true
-    add({
-        id: 'deliver.standards-consistency',
-        area: 'deliver',
-        state: !requireStandards ? 'ok' : hasStandards ? 'ok' : 'missing',
-        severity: requireStandards ? 'required' : 'recommended',
-        label: '交付要求规范门禁时，规范文件必须存在',
-        detail: requireStandards
-            ? hasStandards
-                ? 'requireStandardsGate=true 且阈值文件存在：交付前会要求最新一条规范门禁 PASS'
-                : 'requireStandardsGate=true 但没有 .dsh/standards.json：standards_check 会拒绝运行，交付将永远等不到那条 PASS'
-            : '未要求规范门禁（requireStandardsGate=false）',
-        ...(requireStandards && !hasStandards ? { fix: 'bash scripts/project-config.sh --workspace <repo> --write --standards on（或把 requireStandardsGate 改回 false）' } : {}),
-    })
+    // Tri-state, matching dsh-evidence-gate/standards.ts:decideStandards:
+    // explicit true requires the gate, explicit false is an audited waiver, and
+    // an omitted key auto-requires it when the repository declares standards.
+    add(standardsConsistencyCheck(layout, evidence))
     add({
         id: 'config.audit-trail',
         area: 'deliver',

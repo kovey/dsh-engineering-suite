@@ -109,12 +109,82 @@ test('an unreadable config is unknown, never a pass (regression)', () => {
     assert.match(check?.detail ?? '', /不是合法的 JSON/)
 })
 
-test('requiring the standards gate without a standards file is caught (regression)', () => {
+test('TC-6303 requiring the standards gate without a standards file is caught (regression)', () => {
     const cwd = repo()
     fs.writeFileSync(path.join(cwd, '.dsh', 'evidence-gate.json'), JSON.stringify({ requiredEvidenceKinds: ['test'], requireStandardsGate: true }))
     const check = checkWorkspace({ cwd, now: 0 }).checks.find((item) => item.id === 'deliver.standards-consistency')
     assert.equal(check?.state, 'missing')
+    assert.equal(check?.severity, 'required')
+    assert.ok((check?.fix ?? '') !== '', 'a required finding must name its fix')
     assert.match(check?.detail ?? '', /永远等不到/)
+})
+
+test('TC-6301 未配置 requireStandardsGate + 有 standards.json：交付会自动要求规范门禁 (AC-001)', () => {
+    // The self-check must report what delivery actually does: an omitted key
+    // with a declared standards.json auto-requires the standards gate
+    // (dsh-evidence-gate/standards.ts:decideStandards), not "未要求规范门禁".
+    const cwd = repo()
+    fs.writeFileSync(path.join(cwd, '.dsh', 'standards.json'), JSON.stringify({ rules: {} }))
+    const check = checkWorkspace({ cwd, now: 0 }).checks.find((item) => item.id === 'deliver.standards-consistency')
+    assert.equal(check?.state, 'ok', check?.detail)
+    assert.equal(check?.severity, 'recommended')
+    assert.match(check?.detail ?? '', /未显式配置，但仓库声明了结构规范/)
+    assert.match(check?.detail ?? '', /自动要求/)
+    assert.match(check?.detail ?? '', /最新一条 standards 门禁 PASS/)
+    assert.match(check?.detail ?? '', /\.dsh\/standards\.json/)
+    assert.equal(check?.fix, undefined, 'nothing to fix when the declaration makes the gate automatic')
+})
+
+test('TC-6302 显式 requireStandardsGate=false：partial（建议级）并写明人工豁免留痕 (AC-002)', () => {
+    const cwd = repo()
+    fs.writeFileSync(path.join(cwd, '.dsh', 'standards.json'), JSON.stringify({ rules: {} }))
+    fs.writeFileSync(
+        path.join(cwd, '.dsh', 'evidence-gate.json'),
+        JSON.stringify({ requiredEvidenceKinds: ['test'], requireStandardsGate: false }),
+    )
+    const check = checkWorkspace({ cwd, now: 0 }).checks.find((item) => item.id === 'deliver.standards-consistency')
+    assert.equal(check?.state, 'partial', 'an explicit waiver is a warning, not a neutral ok')
+    assert.equal(check?.severity, 'recommended')
+    assert.match(check?.detail ?? '', /已显式豁免/)
+    assert.match(check?.detail ?? '', /不会要求 standards 门禁/)
+    assert.match(check?.detail ?? '', /manual 豁免/)
+    assert.match(check?.detail ?? '', /留痕/)
+    assert.ok(!/未要求规范门禁/.test(check?.detail ?? ''), 'the old neutral wording must be gone')
+})
+
+test('TC-6304 未配置且没有 standards.json：不要求规范门禁；配置不可读时是 unknown (AC-002)', () => {
+    const cwd = repo()
+    const check = checkWorkspace({ cwd, now: 0 }).checks.find((item) => item.id === 'deliver.standards-consistency')
+    assert.equal(check?.state, 'ok', check?.detail)
+    assert.equal(check?.severity, 'recommended')
+    assert.match(check?.detail ?? '', /仓库未声明结构规范，不要求规范门禁/)
+    assert.equal(check?.fix, undefined)
+
+    // 读不到配置就不说 ok (§5.13 约束 1)：无法判定生效值 → unknown
+    fs.writeFileSync(path.join(cwd, '.dsh', 'evidence-gate.json'), '{ not json')
+    const unreadable = checkWorkspace({ cwd, now: 0 }).checks.find((item) => item.id === 'deliver.standards-consistency')
+    assert.equal(unreadable?.state, 'unknown')
+    assert.match(unreadable?.detail ?? '', /不是合法的 JSON 对象/)
+})
+
+test('TC-6305 显式 standardsFile 指向非默认路径：按声明存在处理并自动要求 (AC-001)', () => {
+    const cwd = repo()
+    fs.writeFileSync(path.join(cwd, '.dsh', 'standards-gate.json'), JSON.stringify({ standardsFile: 'config/custom-standards.json' }))
+    fs.mkdirSync(path.join(cwd, 'config'), { recursive: true })
+    fs.writeFileSync(path.join(cwd, 'config', 'custom-standards.json'), JSON.stringify({ rules: {} }))
+    const check = checkWorkspace({ cwd, now: 0 }).checks.find((item) => item.id === 'deliver.standards-consistency')
+    assert.equal(check?.state, 'ok', check?.detail)
+    assert.match(check?.detail ?? '', /自动要求/)
+    assert.match(check?.detail ?? '', /config\/custom-standards\.json/)
+
+    // 显式 standardsFile 优先于布局根默认位置：指到不存在的文件时，默认
+    // `.dsh/standards.json` 不算声明（与 standards-gate / evidence-gate 同一条解析规则）。
+    const other = repo()
+    fs.writeFileSync(path.join(other, '.dsh', 'standards-gate.json'), JSON.stringify({ standardsFile: 'config/missing.json' }))
+    fs.writeFileSync(path.join(other, '.dsh', 'standards.json'), JSON.stringify({ rules: {} }))
+    const fallback = checkWorkspace({ cwd: other, now: 0 }).checks.find((item) => item.id === 'deliver.standards-consistency')
+    assert.equal(fallback?.state, 'ok', fallback?.detail)
+    assert.match(fallback?.detail ?? '', /仓库未声明结构规范，不要求规范门禁/)
 })
 
 test('TC-1309 a migrated repo has its standards artifacts read from the namespace directory', () => {
