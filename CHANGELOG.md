@@ -1,4 +1,4 @@
-## [未发布]
+## [0.10.0] — 2026-12-23
 
 ### 修复 · 仓库声明了结构规范（standards.json）却可以整个跳过 standards 门禁完成交付（`dsh-evidence-gate` / 真机 gateway 案例）
 
@@ -61,6 +61,13 @@ standards 门禁，结构规范被整个绕过。
   既有"显式 true 无声明 → missing"用例即 TC-6303，仅加编号与 `severity`/`fix` 断言（原断言未改、未删）。
 - **文档（AC-003）**：`docs/ARCHITECTURE.md` §5.7.2 补充"自检同步（`dsh-eng-core` 的 `doctor`）"一段，
   写明三态文案、同一套声明解析与 `unknown` 分支。
+
+### 使用者影响（v0.9.9 → v0.10.0）
+
+- **①：有 `standards.json` 的项目，交付现在必须有本轮 `standards_check` 的 PASS**——此前只需 quality 门禁；gateway 这类声明了结构规范的项目会被拦下，直到跑过 `standards_check`（且门禁晚于最新 command/test 证据）后才能交付。
+- **②：要跳过必须由人显式豁免**——在项目配置 `.dsh/evidence-gate.json` 写 `requireStandardsGate: false`，并会留下一条 `manual` 豁免证据（回执绑定、交付报告可见），不会静默跳过。
+- **③：`suite_status` 自检文案同步为"自动要求"**——仓库有 `standards.json` 而未显式配置时会报"交付会自动要求最新一条 standards 门禁 PASS"；显式豁免会显示 `partial` 并提示留痕。
+- **④：升级后需重启宿主**——交付侧判定与 doctor 自检都在宿主进程内加载，不重启就仍按旧规则（不要求 standards 门禁）。
 
 ## [0.9.9] — 2026-12-17
 
