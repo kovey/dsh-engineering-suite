@@ -1,4 +1,4 @@
-## [未发布]
+## [0.10.1] — 2026-12-24
 
 ### 性能 · 委派子会话不再白等收尾门禁（`dsh-quality-gate`）
 
@@ -24,6 +24,12 @@
 - **顺带**：`evaluateTurnStop` 的 BLOCK steer 文案抽取到 `packages/dsh-quality-gate/src/turn-stop.ts`，
   使 `hooks.ts` 文件行数与 `evaluateTurnStop` 函数行数不超过结构规范基线（未放宽任何阈值）。
 - **回归（AC-004）**：`bash scripts/verify.sh --quiet` → exit 0；`bash scripts/standards-check.sh --quiet` → PASS。
+
+### 使用者影响
+
+- ① 委派子代理完成写操作后不再白等约 3 分钟的收尾门禁（主会话仍会在 turn 停止或显式 `quality_gate_run` 时跑完整命令集）。
+- ② 结构规范基线随 `standards_check` 收敛（53 条已消除违规移出基线，棘轮更紧）。
+- ③ 升级后需重启宿主。
 
 ## [0.10.0] — 2026-12-23
 

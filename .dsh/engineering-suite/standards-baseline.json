@@ -6,7 +6,6 @@
     "cycle|packages/dsh-eng-core/src/doctor.ts|packages/dsh-eng-core/src/doctor.ts -> packages/dsh-eng-core/src/writer-check.ts",
     "cycle|packages/dsh-interaction-gate/src/channels.ts|packages/dsh-interaction-gate/src/channels.ts -> packages/dsh-interaction-gate/src/config.ts",
     "cycle|packages/dsh-knowledge-base/src/config.ts|packages/dsh-knowledge-base/src/config.ts -> packages/dsh-knowledge-base/src/sources.ts",
-    "cycle|packages/dsh-knowledge-base/src/index-store.ts|packages/dsh-knowledge-base/src/index-store.ts -> packages/dsh-knowledge-base/src/search.ts",
     "cycle|packages/dsh-quality-gate/src/budget.ts|packages/dsh-quality-gate/src/budget.ts -> packages/dsh-quality-gate/src/config.ts",
     "cycle|packages/dsh-quality-gate/src/config.ts|packages/dsh-quality-gate/src/config.ts -> packages/dsh-quality-gate/src/contract.ts",
     "cycle|packages/dsh-role-guard/src/agent-teams.ts|packages/dsh-role-guard/src/agent-teams.ts -> packages/dsh-role-guard/src/tools.ts",
@@ -25,19 +24,16 @@
     "maxDepth|packages/dsh-eng-core/src/archive.ts|walk",
     "maxDepth|packages/dsh-eng-core/src/delegation.ts|startDelegation",
     "maxDepth|packages/dsh-eng-core/src/impact.ts|changedRanges",
-    "maxDepth|packages/dsh-eng-core/src/metrics.ts|lexSource",
     "maxDepth|packages/dsh-eng-core/src/mission.ts|MissionStore.recordApproval",
     "maxDepth|packages/dsh-eng-core/src/paths.ts|globToRegExp",
     "maxDepth|packages/dsh-eng-core/src/run.ts|(file)",
     "maxDepth|packages/dsh-eng-core/src/scan.ts|visit",
     "maxDepth|packages/dsh-eng-core/src/scope.ts|apply",
     "maxDepth|packages/dsh-eng-core/src/testing.ts|createFakeHost",
-    "maxDepth|packages/dsh-evidence-gate/src/delivery.ts|evaluateDelivery",
     "maxDepth|packages/dsh-evidence-gate/src/index.ts|apply",
     "maxDepth|packages/dsh-evidence-gate/src/releases.ts|buildMissionNotes",
     "maxDepth|packages/dsh-evidence-gate/src/tools.ts|registerTools",
     "maxDepth|packages/dsh-impact-gate/src/config.ts|resolveEffectiveConfig",
-    "maxDepth|packages/dsh-impact-gate/src/flaky.ts|renderStatus",
     "maxDepth|packages/dsh-impact-gate/src/index.ts|apply",
     "maxDepth|packages/dsh-impact-gate/src/review.ts|runImpactReview",
     "maxDepth|packages/dsh-impact-gate/src/tools.ts|registerTools",
@@ -55,7 +51,6 @@
     "maxDepth|packages/dsh-knowledge-base/src/command.ts|runKbCommand",
     "maxDepth|packages/dsh-knowledge-base/src/index-store.ts|chunkDocument",
     "maxDepth|packages/dsh-knowledge-base/src/index.ts|apply",
-    "maxDepth|packages/dsh-knowledge-base/src/sources.ts|collectFiles",
     "maxDepth|packages/dsh-knowledge-base/src/tools.ts|registerTools",
     "maxDepth|packages/dsh-orchestrator/src/config.ts|resolveAutoDispatch",
     "maxDepth|packages/dsh-orchestrator/src/dispatch.ts|dispatchStage",
@@ -74,22 +69,18 @@
     "maxDepth|packages/dsh-role-guard/src/route.ts|resolveRoute",
     "maxDepth|packages/dsh-role-guard/src/service.ts|createRolePlanner",
     "maxDepth|packages/dsh-role-guard/src/tools.ts|registerTools",
-    "maxDepth|packages/dsh-spec-gate/src/adr.ts|recordAdr",
     "maxDepth|packages/dsh-spec-gate/src/bootstrap.ts|buildIndex",
     "maxDepth|packages/dsh-spec-gate/src/budgets.ts|parseBudgetDeclaration",
     "maxDepth|packages/dsh-spec-gate/src/constraints.ts|evaluateConstraints",
     "maxDepth|packages/dsh-spec-gate/src/guard.ts|guard",
     "maxDepth|packages/dsh-spec-gate/src/index.ts|apply",
     "maxDepth|packages/dsh-spec-gate/src/plan-ledger.ts|buildPlanReport",
-    "maxDepth|packages/dsh-spec-gate/src/review.ts|previewArtifact",
-    "maxDepth|packages/dsh-spec-gate/src/shell.ts|analyzeShellCommandInner",
     "maxDepth|packages/dsh-spec-gate/src/tools.ts|registerTools",
     "maxDepth|packages/dsh-standards-gate/src/index.ts|apply",
     "maxDepth|packages/dsh-standards-gate/src/review.ts|runStructuralReview",
     "maxDepth|packages/dsh-standards-gate/src/tools.ts|requestBinaryApproval",
     "maxDepth|packages/dsh-suite-doctor/src/index.ts|apply",
     "maxDepth|packages/dsh-suite-doctor/src/observe.ts|tallyObservations",
-    "maxDepth|packages/dsh-suite-doctor/src/probe.ts|parseWorkspaceMapping",
     "maxDepth|packages/dsh-suite-doctor/src/tools.ts|registerTools",
     "maxDepth|packages/dsh-supply-chain-gate/src/config.ts|resolveEffectiveConfig",
     "maxDepth|packages/dsh-supply-chain-gate/src/deps.ts|parseDotnetVulnerable",
@@ -107,7 +98,6 @@
     "maxExports|packages/dsh-deploy-gate/src/config.ts|(file)",
     "maxExports|packages/dsh-deploy-gate/src/index.ts|(file)",
     "maxExports|packages/dsh-deploy-gate/src/ledger.ts|(file)",
-    "maxExports|packages/dsh-deploy-gate/src/tools.ts|(file)",
     "maxExports|packages/dsh-eng-core/src/conformance.ts|(file)",
     "maxExports|packages/dsh-eng-core/src/delegation.ts|(file)",
     "maxExports|packages/dsh-eng-core/src/index.ts|(file)",
@@ -136,7 +126,6 @@
     "maxExports|packages/dsh-spec-gate/src/adr.ts|(file)",
     "maxExports|packages/dsh-spec-gate/src/budgets.ts|(file)",
     "maxExports|packages/dsh-spec-gate/src/plan-ledger.ts|(file)",
-    "maxExports|packages/dsh-spec-gate/src/review.ts|(file)",
     "maxExports|packages/dsh-suite-doctor/src/index.ts|(file)",
     "maxExports|packages/dsh-suite-doctor/src/probe.ts|(file)",
     "maxExports|packages/dsh-supply-chain-gate/src/deps.ts|(file)",
@@ -196,10 +185,8 @@
     "maxFileLines|packages/dsh-knowledge-base/src/report.ts|(file)",
     "maxFileLines|packages/dsh-knowledge-base/src/search.ts|(file)",
     "maxFileLines|packages/dsh-knowledge-base/src/sources.ts|(file)",
-    "maxFileLines|packages/dsh-knowledge-base/src/tools.ts|(file)",
     "maxFileLines|packages/dsh-orchestrator/src/config.ts|(file)",
     "maxFileLines|packages/dsh-orchestrator/src/dispatch.ts|(file)",
-    "maxFileLines|packages/dsh-orchestrator/src/gates.ts|(file)",
     "maxFileLines|packages/dsh-orchestrator/src/metrics.ts|(file)",
     "maxFileLines|packages/dsh-orchestrator/src/pipeline.ts|(file)",
     "maxFileLines|packages/dsh-orchestrator/src/sequence.ts|(file)",
@@ -214,7 +201,6 @@
     "maxFileLines|packages/dsh-role-guard/src/tools.ts|(file)",
     "maxFileLines|packages/dsh-spec-gate/src/adr.ts|(file)",
     "maxFileLines|packages/dsh-spec-gate/src/budgets.ts|(file)",
-    "maxFileLines|packages/dsh-spec-gate/src/config.ts|(file)",
     "maxFileLines|packages/dsh-spec-gate/src/guard.ts|(file)",
     "maxFileLines|packages/dsh-spec-gate/src/plan-ledger.ts|(file)",
     "maxFileLines|packages/dsh-spec-gate/src/review.ts|(file)",
@@ -273,7 +259,6 @@
     "maxFunctionLines|packages/dsh-eng-core/src/impact.ts|changedRanges",
     "maxFunctionLines|packages/dsh-eng-core/src/log.ts|createLogger",
     "maxFunctionLines|packages/dsh-eng-core/src/markdown.ts|renderSpecMarkdown",
-    "maxFunctionLines|packages/dsh-eng-core/src/metrics.ts|findCycles",
     "maxFunctionLines|packages/dsh-eng-core/src/metrics.ts|lexSource",
     "maxFunctionLines|packages/dsh-eng-core/src/metrics.ts|measureWorkspace",
     "maxFunctionLines|packages/dsh-eng-core/src/metrics.ts|tsFunctions",
@@ -300,7 +285,6 @@
     "maxFunctionLines|packages/dsh-impact-gate/src/config.ts|resolveEffectiveConfig",
     "maxFunctionLines|packages/dsh-impact-gate/src/flaky.ts|buildPlan",
     "maxFunctionLines|packages/dsh-impact-gate/src/flaky.ts|parseReport",
-    "maxFunctionLines|packages/dsh-impact-gate/src/flaky.ts|renderStatus",
     "maxFunctionLines|packages/dsh-impact-gate/src/index.ts|apply",
     "maxFunctionLines|packages/dsh-impact-gate/src/review.ts|runImpactReview",
     "maxFunctionLines|packages/dsh-impact-gate/src/tools.ts|buildArtifact",
@@ -331,13 +315,10 @@
     "maxFunctionLines|packages/dsh-interaction-gate/src/workspace-mapping.ts|resolveWorkspaceApprovals",
     "maxFunctionLines|packages/dsh-knowledge-base/src/config.ts|resolveEffectiveConfig",
     "maxFunctionLines|packages/dsh-knowledge-base/src/index-store.ts|buildIndex",
-    "maxFunctionLines|packages/dsh-knowledge-base/src/index-store.ts|loadIndex",
     "maxFunctionLines|packages/dsh-knowledge-base/src/index.ts|apply",
     "maxFunctionLines|packages/dsh-knowledge-base/src/report.ts|renderIndexReport",
     "maxFunctionLines|packages/dsh-knowledge-base/src/report.ts|renderStatusReport",
-    "maxFunctionLines|packages/dsh-knowledge-base/src/search.ts|searchIndex",
     "maxFunctionLines|packages/dsh-knowledge-base/src/tools.ts|registerTools",
-    "maxFunctionLines|packages/dsh-knowledge-base/src/tools.ts|runSearch",
     "maxFunctionLines|packages/dsh-orchestrator/src/dispatch.ts|dispatchStage",
     "maxFunctionLines|packages/dsh-orchestrator/src/gates.ts|evaluateFacts",
     "maxFunctionLines|packages/dsh-orchestrator/src/hooks.ts|evaluateAutoAdvance",
@@ -354,7 +335,6 @@
     "maxFunctionLines|packages/dsh-orchestrator/src/sequence.ts|stopAction",
     "maxFunctionLines|packages/dsh-quality-gate/src/budget.ts|acquireBaselineLock",
     "maxFunctionLines|packages/dsh-quality-gate/src/budget.ts|compareRegression",
-    "maxFunctionLines|packages/dsh-quality-gate/src/budget.ts|measureBudget",
     "maxFunctionLines|packages/dsh-quality-gate/src/budget.ts|parseBudget",
     "maxFunctionLines|packages/dsh-quality-gate/src/budget.ts|parseSpecBudgets",
     "maxFunctionLines|packages/dsh-quality-gate/src/budget.ts|renderBudgets",
@@ -385,9 +365,7 @@
     "maxFunctionLines|packages/dsh-spec-gate/src/plan-ledger.ts|buildPlanReport",
     "maxFunctionLines|packages/dsh-spec-gate/src/plan-ledger.ts|renderPlanReport",
     "maxFunctionLines|packages/dsh-spec-gate/src/prompt.ts|sectionText",
-    "maxFunctionLines|packages/dsh-spec-gate/src/review.ts|previewArtifact",
     "maxFunctionLines|packages/dsh-spec-gate/src/review.ts|tuiReview",
-    "maxFunctionLines|packages/dsh-spec-gate/src/shell.ts|analyzeShellCommandInner",
     "maxFunctionLines|packages/dsh-spec-gate/src/tools.ts|registerTools",
     "maxFunctionLines|packages/dsh-spec-gate/src/tools.ts|requestApproval",
     "maxFunctionLines|packages/dsh-spec-gate/src/tools.ts|rich",
@@ -398,9 +376,6 @@
     "maxFunctionLines|packages/dsh-standards-gate/src/tools.ts|registerTools",
     "maxFunctionLines|packages/dsh-standards-gate/src/tools.ts|renderCheck",
     "maxFunctionLines|packages/dsh-suite-doctor/src/config.ts|resolveEffectiveConfig",
-    "maxFunctionLines|packages/dsh-suite-doctor/src/im-approval.ts|imApprovalChecks",
-    "maxFunctionLines|packages/dsh-suite-doctor/src/im-approval.ts|workspaceMappingCheckOf",
-    "maxFunctionLines|packages/dsh-suite-doctor/src/index.ts|apply",
     "maxFunctionLines|packages/dsh-suite-doctor/src/observe.ts|tallyObservations",
     "maxFunctionLines|packages/dsh-suite-doctor/src/probe.ts|probeInteraction",
     "maxFunctionLines|packages/dsh-suite-doctor/src/probe.ts|probeRuntime",
@@ -450,30 +425,21 @@
     "maxIfBlockLines|packages/dsh-deploy-gate/src/tools.ts|registerTools#L2346",
     "maxIfBlockLines|packages/dsh-deploy-gate/src/tools.ts|registerTools#L2434",
     "maxIfBlockLines|packages/dsh-deploy-gate/src/tools.ts|registerTools#L2629",
-    "maxIfBlockLines|packages/dsh-deploy-gate/src/tools.ts|suiteSurface",
     "maxIfBlockLines|packages/dsh-eng-core/src/conformance.ts|consistencyDimension",
     "maxIfBlockLines|packages/dsh-eng-core/src/delegation.ts|startDelegation",
     "maxIfBlockLines|packages/dsh-eng-core/src/doctor.ts|checkWorkspace",
     "maxIfBlockLines|packages/dsh-eng-core/src/doctor.ts|withRuntime",
     "maxIfBlockLines|packages/dsh-eng-core/src/impact.ts|changedRanges",
     "maxIfBlockLines|packages/dsh-eng-core/src/metrics.ts|analyzePythonFunctions",
-    "maxIfBlockLines|packages/dsh-eng-core/src/metrics.ts|lexSource",
-    "maxIfBlockLines|packages/dsh-eng-core/src/metrics.ts|measureWorkspace",
     "maxIfBlockLines|packages/dsh-eng-core/src/scope.ts|apply",
     "maxIfBlockLines|packages/dsh-eng-core/src/testing.ts|createFakeHost",
     "maxIfBlockLines|packages/dsh-eng-core/src/testing.ts|createFakeHost#L258",
-    "maxIfBlockLines|packages/dsh-evidence-gate/src/delivery.ts|evaluateDelivery",
-    "maxIfBlockLines|packages/dsh-evidence-gate/src/delivery.ts|evaluateDelivery#L239",
-    "maxIfBlockLines|packages/dsh-evidence-gate/src/delivery.ts|evaluateDelivery#L299",
-    "maxIfBlockLines|packages/dsh-evidence-gate/src/delivery.ts|evaluateDelivery#L370",
     "maxIfBlockLines|packages/dsh-evidence-gate/src/index.ts|apply",
     "maxIfBlockLines|packages/dsh-evidence-gate/src/tools.ts|registerTools",
     "maxIfBlockLines|packages/dsh-evidence-gate/src/tools.ts|registerTools#L580",
     "maxIfBlockLines|packages/dsh-impact-gate/src/config.ts|resolveEffectiveConfig",
     "maxIfBlockLines|packages/dsh-impact-gate/src/config.ts|resolveEffectiveConfig#L352",
     "maxIfBlockLines|packages/dsh-impact-gate/src/flaky.ts|parseReport",
-    "maxIfBlockLines|packages/dsh-impact-gate/src/flaky.ts|renderStatus",
-    "maxIfBlockLines|packages/dsh-impact-gate/src/flaky.ts|renderStatus#L1015",
     "maxIfBlockLines|packages/dsh-impact-gate/src/index.ts|apply",
     "maxIfBlockLines|packages/dsh-impact-gate/src/tools.ts|registerTools",
     "maxIfBlockLines|packages/dsh-impact-gate/src/tools.ts|registerTools#L1405",
@@ -508,9 +474,6 @@
     "maxIfBlockLines|packages/dsh-orchestrator/src/sequence.ts|stopAction",
     "maxIfBlockLines|packages/dsh-quality-gate/src/budget.ts|acquireBaselineLock",
     "maxIfBlockLines|packages/dsh-quality-gate/src/budget.ts|compareRegression",
-    "maxIfBlockLines|packages/dsh-quality-gate/src/budget.ts|measureBudget",
-    "maxIfBlockLines|packages/dsh-quality-gate/src/budget.ts|measureBudget#L1466",
-    "maxIfBlockLines|packages/dsh-quality-gate/src/budget.ts|measureBudget#L1505",
     "maxIfBlockLines|packages/dsh-quality-gate/src/config.ts|resolveEffectiveConfig",
     "maxIfBlockLines|packages/dsh-quality-gate/src/config.ts|resolveEffectiveConfig#L335",
     "maxIfBlockLines|packages/dsh-quality-gate/src/contract.ts|evaluateContract",
@@ -529,26 +492,10 @@
     "maxIfBlockLines|packages/dsh-spec-gate/src/budgets.ts|parseBudgetDeclaration",
     "maxIfBlockLines|packages/dsh-spec-gate/src/budgets.ts|parseBudgetDeclaration#L372",
     "maxIfBlockLines|packages/dsh-spec-gate/src/budgets.ts|parseBudgetDeclaration#L379",
-    "maxIfBlockLines|packages/dsh-spec-gate/src/index.ts|apply",
-    "maxIfBlockLines|packages/dsh-spec-gate/src/review.ts|previewArtifact",
-    "maxIfBlockLines|packages/dsh-spec-gate/src/review.ts|previewArtifact#L268",
-    "maxIfBlockLines|packages/dsh-spec-gate/src/tools.ts|registerTools",
-    "maxIfBlockLines|packages/dsh-spec-gate/src/tools.ts|registerTools#L1187",
-    "maxIfBlockLines|packages/dsh-spec-gate/src/tools.ts|registerTools#L1214",
-    "maxIfBlockLines|packages/dsh-spec-gate/src/tools.ts|registerTools#L1348",
-    "maxIfBlockLines|packages/dsh-spec-gate/src/tools.ts|registerTools#L890",
-    "maxIfBlockLines|packages/dsh-spec-gate/src/tools.ts|registerTools#L915",
-    "maxIfBlockLines|packages/dsh-spec-gate/src/tools.ts|rich",
-    "maxIfBlockLines|packages/dsh-spec-gate/src/tools.ts|rich#L2106",
-    "maxIfBlockLines|packages/dsh-spec-gate/src/tools.ts|rich#L2108",
     "maxIfBlockLines|packages/dsh-standards-gate/src/tools.ts|registerTools",
     "maxIfBlockLines|packages/dsh-standards-gate/src/tools.ts|registerTools#L1260",
     "maxIfBlockLines|packages/dsh-standards-gate/src/tools.ts|registerTools#L987",
-    "maxIfBlockLines|packages/dsh-suite-doctor/src/im-approval.ts|imApprovalChecks",
-    "maxIfBlockLines|packages/dsh-suite-doctor/src/im-approval.ts|workspaceMappingCheckOf",
-    "maxIfBlockLines|packages/dsh-suite-doctor/src/im-approval.ts|workspaceMappingCheckOf#L360",
     "maxIfBlockLines|packages/dsh-suite-doctor/src/probe.ts|probeInteraction",
-    "maxIfBlockLines|packages/dsh-suite-doctor/src/probe.ts|probeInteraction#L827",
     "maxIfBlockLines|packages/dsh-supply-chain-gate/src/config.ts|resolveEffectiveConfig",
     "maxIfBlockLines|packages/dsh-supply-chain-gate/src/config.ts|resolveEffectiveConfig#L360",
     "maxIfBlockLines|packages/dsh-supply-chain-gate/src/config.ts|resolveEffectiveConfig#L408",
@@ -591,11 +538,6 @@
     },
     {
       "key": "cycle|packages/dsh-knowledge-base/src/config.ts|packages/dsh-knowledge-base/src/config.ts -> packages/dsh-knowledge-base/src/sources.ts",
-      "actual": 2,
-      "limit": 0
-    },
-    {
-      "key": "cycle|packages/dsh-knowledge-base/src/index-store.ts|packages/dsh-knowledge-base/src/index-store.ts -> packages/dsh-knowledge-base/src/search.ts",
       "actual": 2,
       "limit": 0
     },
@@ -690,11 +632,6 @@
       "limit": 4
     },
     {
-      "key": "maxDepth|packages/dsh-eng-core/src/metrics.ts|lexSource",
-      "actual": 6,
-      "limit": 4
-    },
-    {
       "key": "maxDepth|packages/dsh-eng-core/src/mission.ts|MissionStore.recordApproval",
       "actual": 5,
       "limit": 4
@@ -725,11 +662,6 @@
       "limit": 4
     },
     {
-      "key": "maxDepth|packages/dsh-evidence-gate/src/delivery.ts|evaluateDelivery",
-      "actual": 5,
-      "limit": 4
-    },
-    {
       "key": "maxDepth|packages/dsh-evidence-gate/src/index.ts|apply",
       "actual": 6,
       "limit": 4
@@ -746,11 +678,6 @@
     },
     {
       "key": "maxDepth|packages/dsh-impact-gate/src/config.ts|resolveEffectiveConfig",
-      "actual": 6,
-      "limit": 4
-    },
-    {
-      "key": "maxDepth|packages/dsh-impact-gate/src/flaky.ts|renderStatus",
       "actual": 6,
       "limit": 4
     },
@@ -837,11 +764,6 @@
     {
       "key": "maxDepth|packages/dsh-knowledge-base/src/index.ts|apply",
       "actual": 7,
-      "limit": 4
-    },
-    {
-      "key": "maxDepth|packages/dsh-knowledge-base/src/sources.ts|collectFiles",
-      "actual": 5,
       "limit": 4
     },
     {
@@ -935,11 +857,6 @@
       "limit": 4
     },
     {
-      "key": "maxDepth|packages/dsh-spec-gate/src/adr.ts|recordAdr",
-      "actual": 5,
-      "limit": 4
-    },
-    {
       "key": "maxDepth|packages/dsh-spec-gate/src/bootstrap.ts|buildIndex",
       "actual": 5,
       "limit": 4
@@ -970,16 +887,6 @@
       "limit": 4
     },
     {
-      "key": "maxDepth|packages/dsh-spec-gate/src/review.ts|previewArtifact",
-      "actual": 6,
-      "limit": 4
-    },
-    {
-      "key": "maxDepth|packages/dsh-spec-gate/src/shell.ts|analyzeShellCommandInner",
-      "actual": 6,
-      "limit": 4
-    },
-    {
       "key": "maxDepth|packages/dsh-spec-gate/src/tools.ts|registerTools",
       "actual": 9,
       "limit": 4
@@ -1006,11 +913,6 @@
     },
     {
       "key": "maxDepth|packages/dsh-suite-doctor/src/observe.ts|tallyObservations",
-      "actual": 5,
-      "limit": 4
-    },
-    {
-      "key": "maxDepth|packages/dsh-suite-doctor/src/probe.ts|parseWorkspaceMapping",
       "actual": 5,
       "limit": 4
     },
@@ -1096,11 +998,6 @@
     },
     {
       "key": "maxExports|packages/dsh-deploy-gate/src/ledger.ts|(file)",
-      "actual": 17,
-      "limit": 15
-    },
-    {
-      "key": "maxExports|packages/dsh-deploy-gate/src/tools.ts|(file)",
       "actual": 17,
       "limit": 15
     },
@@ -1242,11 +1139,6 @@
     {
       "key": "maxExports|packages/dsh-spec-gate/src/plan-ledger.ts|(file)",
       "actual": 25,
-      "limit": 15
-    },
-    {
-      "key": "maxExports|packages/dsh-spec-gate/src/review.ts|(file)",
-      "actual": 18,
       "limit": 15
     },
     {
@@ -1545,11 +1437,6 @@
       "limit": 300
     },
     {
-      "key": "maxFileLines|packages/dsh-knowledge-base/src/tools.ts|(file)",
-      "actual": 303,
-      "limit": 300
-    },
-    {
       "key": "maxFileLines|packages/dsh-orchestrator/src/config.ts|(file)",
       "actual": 358,
       "limit": 300
@@ -1557,11 +1444,6 @@
     {
       "key": "maxFileLines|packages/dsh-orchestrator/src/dispatch.ts|(file)",
       "actual": 494,
-      "limit": 300
-    },
-    {
-      "key": "maxFileLines|packages/dsh-orchestrator/src/gates.ts|(file)",
-      "actual": 308,
       "limit": 300
     },
     {
@@ -1632,11 +1514,6 @@
     {
       "key": "maxFileLines|packages/dsh-spec-gate/src/budgets.ts|(file)",
       "actual": 835,
-      "limit": 300
-    },
-    {
-      "key": "maxFileLines|packages/dsh-spec-gate/src/config.ts|(file)",
-      "actual": 365,
       "limit": 300
     },
     {
@@ -1930,11 +1807,6 @@
       "limit": 60
     },
     {
-      "key": "maxFunctionLines|packages/dsh-eng-core/src/metrics.ts|findCycles",
-      "actual": 102,
-      "limit": 60
-    },
-    {
       "key": "maxFunctionLines|packages/dsh-eng-core/src/metrics.ts|lexSource",
       "actual": 117,
       "limit": 60
@@ -2062,11 +1934,6 @@
     {
       "key": "maxFunctionLines|packages/dsh-impact-gate/src/flaky.ts|parseReport",
       "actual": 97,
-      "limit": 60
-    },
-    {
-      "key": "maxFunctionLines|packages/dsh-impact-gate/src/flaky.ts|renderStatus",
-      "actual": 111,
       "limit": 60
     },
     {
@@ -2220,11 +2087,6 @@
       "limit": 60
     },
     {
-      "key": "maxFunctionLines|packages/dsh-knowledge-base/src/index-store.ts|loadIndex",
-      "actual": 82,
-      "limit": 60
-    },
-    {
       "key": "maxFunctionLines|packages/dsh-knowledge-base/src/index.ts|apply",
       "actual": 89,
       "limit": 60
@@ -2240,18 +2102,8 @@
       "limit": 60
     },
     {
-      "key": "maxFunctionLines|packages/dsh-knowledge-base/src/search.ts|searchIndex",
-      "actual": 103,
-      "limit": 60
-    },
-    {
       "key": "maxFunctionLines|packages/dsh-knowledge-base/src/tools.ts|registerTools",
       "actual": 78,
-      "limit": 60
-    },
-    {
-      "key": "maxFunctionLines|packages/dsh-knowledge-base/src/tools.ts|runSearch",
-      "actual": 65,
       "limit": 60
     },
     {
@@ -2332,11 +2184,6 @@
     {
       "key": "maxFunctionLines|packages/dsh-quality-gate/src/budget.ts|compareRegression",
       "actual": 63,
-      "limit": 60
-    },
-    {
-      "key": "maxFunctionLines|packages/dsh-quality-gate/src/budget.ts|measureBudget",
-      "actual": 157,
       "limit": 60
     },
     {
@@ -2490,18 +2337,8 @@
       "limit": 60
     },
     {
-      "key": "maxFunctionLines|packages/dsh-spec-gate/src/review.ts|previewArtifact",
-      "actual": 79,
-      "limit": 60
-    },
-    {
       "key": "maxFunctionLines|packages/dsh-spec-gate/src/review.ts|tuiReview",
       "actual": 114,
-      "limit": 60
-    },
-    {
-      "key": "maxFunctionLines|packages/dsh-spec-gate/src/shell.ts|analyzeShellCommandInner",
-      "actual": 63,
       "limit": 60
     },
     {
@@ -2552,21 +2389,6 @@
     {
       "key": "maxFunctionLines|packages/dsh-suite-doctor/src/config.ts|resolveEffectiveConfig",
       "actual": 72,
-      "limit": 60
-    },
-    {
-      "key": "maxFunctionLines|packages/dsh-suite-doctor/src/im-approval.ts|imApprovalChecks",
-      "actual": 118,
-      "limit": 60
-    },
-    {
-      "key": "maxFunctionLines|packages/dsh-suite-doctor/src/im-approval.ts|workspaceMappingCheckOf",
-      "actual": 149,
-      "limit": 60
-    },
-    {
-      "key": "maxFunctionLines|packages/dsh-suite-doctor/src/index.ts|apply",
-      "actual": 80,
       "limit": 60
     },
     {
@@ -2815,11 +2637,6 @@
       "limit": 20
     },
     {
-      "key": "maxIfBlockLines|packages/dsh-deploy-gate/src/tools.ts|suiteSurface",
-      "actual": 22,
-      "limit": 20
-    },
-    {
       "key": "maxIfBlockLines|packages/dsh-eng-core/src/conformance.ts|consistencyDimension",
       "actual": 21,
       "limit": 20
@@ -2850,16 +2667,6 @@
       "limit": 20
     },
     {
-      "key": "maxIfBlockLines|packages/dsh-eng-core/src/metrics.ts|lexSource",
-      "actual": 29,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-eng-core/src/metrics.ts|measureWorkspace",
-      "actual": 32,
-      "limit": 20
-    },
-    {
       "key": "maxIfBlockLines|packages/dsh-eng-core/src/scope.ts|apply",
       "actual": 21,
       "limit": 20
@@ -2872,26 +2679,6 @@
     {
       "key": "maxIfBlockLines|packages/dsh-eng-core/src/testing.ts|createFakeHost#L258",
       "actual": 30,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-evidence-gate/src/delivery.ts|evaluateDelivery",
-      "actual": 40,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-evidence-gate/src/delivery.ts|evaluateDelivery#L239",
-      "actual": 94,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-evidence-gate/src/delivery.ts|evaluateDelivery#L299",
-      "actual": 33,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-evidence-gate/src/delivery.ts|evaluateDelivery#L370",
-      "actual": 25,
       "limit": 20
     },
     {
@@ -2922,16 +2709,6 @@
     {
       "key": "maxIfBlockLines|packages/dsh-impact-gate/src/flaky.ts|parseReport",
       "actual": 41,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-impact-gate/src/flaky.ts|renderStatus",
-      "actual": 66,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-impact-gate/src/flaky.ts|renderStatus#L1015",
-      "actual": 23,
       "limit": 20
     },
     {
@@ -3105,21 +2882,6 @@
       "limit": 20
     },
     {
-      "key": "maxIfBlockLines|packages/dsh-quality-gate/src/budget.ts|measureBudget",
-      "actual": 34,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-quality-gate/src/budget.ts|measureBudget#L1466",
-      "actual": 36,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-quality-gate/src/budget.ts|measureBudget#L1505",
-      "actual": 21,
-      "limit": 20
-    },
-    {
       "key": "maxIfBlockLines|packages/dsh-quality-gate/src/config.ts|resolveEffectiveConfig",
       "actual": 40,
       "limit": 20
@@ -3210,66 +2972,6 @@
       "limit": 20
     },
     {
-      "key": "maxIfBlockLines|packages/dsh-spec-gate/src/index.ts|apply",
-      "actual": 22,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-spec-gate/src/review.ts|previewArtifact",
-      "actual": 24,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-spec-gate/src/review.ts|previewArtifact#L268",
-      "actual": 23,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-spec-gate/src/tools.ts|registerTools",
-      "actual": 28,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-spec-gate/src/tools.ts|registerTools#L1187",
-      "actual": 122,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-spec-gate/src/tools.ts|registerTools#L1214",
-      "actual": 24,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-spec-gate/src/tools.ts|registerTools#L1348",
-      "actual": 23,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-spec-gate/src/tools.ts|registerTools#L890",
-      "actual": 24,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-spec-gate/src/tools.ts|registerTools#L915",
-      "actual": 37,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-spec-gate/src/tools.ts|rich",
-      "actual": 21,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-spec-gate/src/tools.ts|rich#L2106",
-      "actual": 34,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-spec-gate/src/tools.ts|rich#L2108",
-      "actual": 26,
-      "limit": 20
-    },
-    {
       "key": "maxIfBlockLines|packages/dsh-standards-gate/src/tools.ts|registerTools",
       "actual": 103,
       "limit": 20
@@ -3285,28 +2987,8 @@
       "limit": 20
     },
     {
-      "key": "maxIfBlockLines|packages/dsh-suite-doctor/src/im-approval.ts|imApprovalChecks",
-      "actual": 33,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-suite-doctor/src/im-approval.ts|workspaceMappingCheckOf",
-      "actual": 39,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-suite-doctor/src/im-approval.ts|workspaceMappingCheckOf#L360",
-      "actual": 39,
-      "limit": 20
-    },
-    {
       "key": "maxIfBlockLines|packages/dsh-suite-doctor/src/probe.ts|probeInteraction",
       "actual": 23,
-      "limit": 20
-    },
-    {
-      "key": "maxIfBlockLines|packages/dsh-suite-doctor/src/probe.ts|probeInteraction#L827",
-      "actual": 22,
       "limit": 20
     },
     {
