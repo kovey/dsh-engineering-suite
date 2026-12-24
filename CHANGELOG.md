@@ -1,3 +1,30 @@
+## [未发布]
+
+### 性能 · 委派子会话不再白等收尾门禁（`dsh-quality-gate`）
+
+子代理每次改完文件，turn 结束前都会串行 await `agent/turn-stopping` 钩子；`dsh-quality-gate` 在
+`pendingWrites > 0` 时会自动跑完整命令集（本仓库 `verify.sh --quiet` 约 180s）。实测三个子会话
+`step/end → turn/end` 间隔 193s / 182s / 186s，门禁日志的 `收尾门禁 PASS（触发：pendingWrites）`
+时间戳与 `turn/end` 同一毫秒；两个无写操作的会话间隔 0s。
+
+- **跳过委派子会话（AC-001）**：`evaluateTurnStop` 入口先看 `parentSessionIdOf(agent)`
+  （`session.header.parentSession`，`dsh-eng-core`）；非空 → 直接返回：不跑命令、不写 gate 记录，
+  只记一条 info 日志「委派子会话跳过收尾门禁（由主会话负责）」，`GateSessions.claimChildSkipLog`
+  保证每会话只记一次。
+- **主会话不变（AC-002）**：`pendingWrites` / `fingerprint` 两个触发器与既有指纹基线逻辑
+  （`decideTrigger`）未改；子会话写入后，主会话下一次 turn-stopping 仍按 `fingerprint` 触发重跑完整命令集。
+- **交付把门不变（AC-003）**：`mission_complete` 仍要求 `dsh-quality-gate` 的完整（`scope.full`）PASS
+  且晚于最新 command/test 证据——子会话跳过自动门禁不会让没跑过门禁的改动被交付。
+- **测试（AC-004）**：`packages/dsh-quality-gate/test/quality-gate.test.ts` 新增 TC-6501 / TC-6502 /
+  TC-6503 / TC-6505（主会话照常执行并记录；子会话跳过且命令执行计数 0、不写 gate；子会话写入后主会话
+  指纹触发命中；子会话多次 turn-stopping 日志只记一次）；既有断言零改动全过；TC-6504 由
+  `dsh-evidence-gate` 既有「缺 PASS 门禁就拒绝」用例覆盖（断言未改）。
+- **文档（AC-004）**：`docs/ARCHITECTURE.md` 新增 §5.42（跳过规则、约 180s 实测理由、质量由主会话/交付把关），
+  §4 钩子表同步标注。
+- **顺带**：`evaluateTurnStop` 的 BLOCK steer 文案抽取到 `packages/dsh-quality-gate/src/turn-stop.ts`，
+  使 `hooks.ts` 文件行数与 `evaluateTurnStop` 函数行数不超过结构规范基线（未放宽任何阈值）。
+- **回归（AC-004）**：`bash scripts/verify.sh --quiet` → exit 0；`bash scripts/standards-check.sh --quiet` → PASS。
+
 ## [0.10.0] — 2026-12-23
 
 ### 修复 · 仓库声明了结构规范（standards.json）却可以整个跳过 standards 门禁完成交付（`dsh-evidence-gate` / 真机 gateway 案例）

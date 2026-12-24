@@ -73,7 +73,7 @@
 | `tools/pre-execute` | waterfall | spec-gate（策略）、audit-trail（记录/快照） | 写操作前置拦截、审计与快照 |
 | `tools/post-execute` | waterfall | quality-gate | 写后 lint 反馈回路（`block` 把失败塞回模型） |
 | `tools/result` | emit | audit-trail | 结果与耗时落盘 |
-| `agent/turn-stopping` | serial | quality-gate | “声称完成”边界：跑门禁，`BLOCK` 时 `agent.steer()` 阻止收尾 |
+| `agent/turn-stopping` | serial | quality-gate | “声称完成”边界：跑门禁，`BLOCK` 时 `agent.steer()` 阻止收尾；委派子会话跳过（§5.42） |
 | `agent/pre-step` | waterfall | audit-trail | 学习当前 turn 号（`ToolExecution` 里没有 turn） |
 | `agent/disposed` | emit | quality-gate | 清理会话级计数 |
 | `ctx.tools.guard()` | 单调拒绝 | spec-gate | 任何 listener 都无法把拒绝翻回允许 |
@@ -3006,6 +3006,36 @@ plan 是否经过审核"，以及拆分开关生效值的读取。role-guard 的
 `spec_approve`、`split/` 目录未被创建），标题同步；同时新增一条直接调用导出函数 `runSplitPlanTool`
 的用例，钉住正文自己的"还没有规格（spec 缺失，没有 AC oracle）"拒绝——工具路径已经到不了那个分支
 （准入先答），但它是导出 API 的防御层，不能因为不可达就变成没有断言覆盖的代码。
+
+### 5.42 委派子会话不跑收尾门禁（`dsh-quality-gate`）：子会话不白等，质量由主会话/交付把关
+
+**问题（实测）**：宿主在 turn 结束前串行 await `agent/turn-stopping` 钩子，而 `dsh-quality-gate` 在
+`pendingWrites > 0` 时会自动跑完整命令集（本仓库 `scripts/verify.sh --quiet` 约 180s）。子代理每次改完文件
+都要在 `turn/end` 前白等这段时间：三个真实子会话 `step/end → turn/end` 间隔 193s / 182s / 186s，门禁日志的
+`收尾门禁 PASS（触发：pendingWrites）` 时间戳与 `turn/end` 同一毫秒；两个无写操作的会话间隔 0s。
+
+**规则**：`evaluateTurnStop` 在入口用 `parentSessionIdOf(agent)` 判定会话身份（`dsh-eng-core`，即
+`session.header.parentSession` 非空）：
+
+- **委派子会话**（parentSession 非空）→ 直接返回：不跑命令、不写 gate 记录、不动会话状态；只记一条
+  info 日志「委派子会话跳过收尾门禁（由主会话负责）」，由 `GateSessions.claimChildSkipLog` 保证每会话
+  只记一次（`agent/disposed` 时随会话状态一起清理）。
+- **主会话**（parentSession 为空）→ 行为完全不变：`pendingWrites` 与 `fingerprint` 两个触发器、
+  既有指纹基线比较（`decideTrigger`）都不改；子会话写入后，主会话下一次 turn-stopping 仍会因
+  `git diff` 摘要变化命中 `fingerprint` 并跑完整命令集。
+
+**为什么质量仍然把得住**：跳过只发生在子会话的收尾自动触发这一条路径，不改变任何质量要求——
+主会话的收尾门禁照旧覆盖子会话改过的工作区（指纹触发），而交付侧 `mission_complete` 仍要求
+`dsh-quality-gate` 的完整（`scope.full`）PASS 且晚于最新 command/test 证据；没跑过门禁的改动不能交付。
+
+**测试**：`packages/dsh-quality-gate/test/quality-gate.test.ts` 的 TC-6501（主会话照常执行并记录）、
+TC-6502（子会话跳过：命令执行计数 0、不写 gate、日志有跳过说明）、TC-6503（子会话写入后主会话指纹触发
+命中并跑完整命令集）、TC-6505（子会话多次 turn-stopping 只记一次日志）；TC-6504 由
+`dsh-evidence-gate` 既有「缺 PASS 门禁就拒绝」用例覆盖（断言未改）。
+
+**边界**：跳过只针对收尾自动门禁；子会话的写后 lint（`tools/post-execute`，本仓库约 7s 的
+`typecheck-all.sh`）不在本次范围，仍按配置执行。steer 文案抽到 `src/turn-stop.ts`，使 `hooks.ts`
+文件行数与 `evaluateTurnStop` 函数行数不超过结构规范基线。
 
 ## 6. 为什么这样切分
 

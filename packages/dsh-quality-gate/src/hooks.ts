@@ -12,6 +12,8 @@
  *     (`pendingWrites`), or the workspace changed since the newest recorded
  *     gate (`gitFingerprint(...).diffDigest`) — the latter catches shell edits,
  *     external editors and `git checkout`, which no write hook can see.
+ *     A delegated child session skips this gate: the main session's
+ *     fingerprint trigger and the delivery gate cover its edits instead.
  *
  * Both paths are loop-broken by design: identical failures are reported once,
  * corrective steers are capped per (session, mission) turn, and a gate only
@@ -23,10 +25,10 @@
  * @module dsh-quality-gate/hooks
  */
 
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import './sources.js'
 import {
     gitFingerprint,
+    parentSessionIdOf,
     sessionIdOf,
     type AgentLike,
     type GitFingerprint,
@@ -36,6 +38,7 @@ import {
 } from 'dsh-eng-core'
 import type { QualityGateConfig } from './config.js'
 import { failureSignature, renderVerdict, runGate, selectCommands, type GateVerdict } from './gate.js'
+import { turnStopSteerMessage, type GateTrigger } from './turn-stop.js'
 import type { Logger } from 'dsh-eng-core'
 
 /** The per-turn counters of one (session, mission) pair. */
@@ -71,6 +74,7 @@ export const NO_MISSION = '(no-mission)'
 export class GateSessions {
     private readonly states = new Map<string, SessionGateState>()
     private readonly noCwdWarned = new Set<string>()
+    private readonly childSkipLogged = new Set<string>()
 
     /** Read (creating) the state of one session. */
     stateFor(sessionId: string): SessionGateState {
@@ -112,16 +116,25 @@ export class GateSessions {
         return true
     }
 
+    /** Claim the one-time "delegated child skips the turn-stop gate" log. */
+    claimChildSkipLog(sessionId: string): boolean {
+        if (this.childSkipLogged.has(sessionId)) return false
+        this.childSkipLogged.add(sessionId)
+        return true
+    }
+
     /** Forget a session. */
     clear(sessionId: string): void {
         this.states.delete(sessionId)
         this.noCwdWarned.delete(sessionId)
+        this.childSkipLogged.delete(sessionId)
     }
 
     /** Forget everything (plugin teardown). */
     clearAll(): void {
         this.states.clear()
         this.noCwdWarned.clear()
+        this.childSkipLogged.clear()
     }
 }
 
@@ -160,9 +173,6 @@ interface TurnStoppingPayload {
     turn?: number
     signal?: AbortSignal
 }
-
-/** Why the turn-stop gate ran (reported in the log and in the steering). */
-export type GateTrigger = 'pendingWrites' | 'fingerprint'
 
 /**
  * The workspace root the session *declared*.
@@ -361,6 +371,14 @@ async function evaluateTurnStop(deps: HookDeps, payload: TurnStoppingPayload): P
     // and an already-aborted signal never fires an `abort` listener.
     if (payload.signal?.aborted === true) return
     const agent = payload.agent
+    const parentSession = parentSessionIdOf(agent)
+    if (parentSession !== undefined) {
+        const childSession = sessionIdOf(agent)
+        if (childSession !== undefined && deps.sessions.claimChildSkipLog(childSession)) {
+            logger.info(`委派子会话跳过收尾门禁（由主会话负责）：session ${childSession}（parent ${parentSession}）`)
+        }
+        return
+    }
     const sessionId = sessionIdOf(agent)
     if (sessionId === undefined) return
     const cwd = declaredCwdOf(agent)
@@ -409,24 +427,6 @@ async function evaluateTurnStop(deps: HookDeps, payload: TurnStoppingPayload): P
     }
     if (agent?.steer === undefined) return
     counters.blocksThisTurn += 1
-    agent.steer(
-        createUserMessage({
-            content: [
-                {
-                    type: 'text',
-                    text: [
-                        '⛔ 质量门禁未通过，本轮不能收尾。',
-                        `触发：${trigger === 'pendingWrites' ? '本轮有写类工具调用' : '工作区自上次门禁后发生变化（指纹不同）'}；覆盖：${coverage}。`,
-                        renderVerdict(verdict, { heading: '质量门禁', outputBytes: 3_000 }),
-                        '',
-                        `下一步：修复上面的失败命令后重新运行 \`quality_gate_run\`（本轮的阻断次数 ${counters.blocksThisTurn}/${cap}）。`,
-                        '不要通过删除/跳过测试或放宽断言来让门禁变绿。',
-                    ].join('\n'),
-                },
-            ],
-            // Our OWN source kind — see `sources.ts`.
-            source: { kind: 'dsh-quality-gate', form: 'notice', summary: `质量门禁 BLOCK：${verdict.reason}`.slice(0, 120) },
-        }),
-    )
+    agent.steer(turnStopSteerMessage({ trigger, coverage, verdict, blocksThisTurn: counters.blocksThisTurn, cap }))
     logger.warn(`收尾门禁 BLOCK（触发：${trigger}；${gateId ?? '无 mission'}）：${verdict.reason}`)
 }

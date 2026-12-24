@@ -57,6 +57,30 @@ async function write(fake: FakeHost, toolName = 'write'): Promise<unknown> {
     return await fake.waterfall('tools/post-execute', [exec, result], () => ({ kind: 'accept' }))
 }
 
+/** A delegated child session: `session.header.parentSession` is non-empty. */
+function childAgent(cwd: string, id: string, parentSession: string): Record<string, unknown> {
+    return { id: `${id}-agent`, session: { id, header: { id, cwd, parentSession } } }
+}
+
+async function writeAs(fake: FakeHost, agent: unknown, toolName = 'write'): Promise<unknown> {
+    const exec = { name: toolName, agent, callId: `call-${Math.random()}`, arguments: { file_path: 'src/a.ts' } }
+    const result = { isError: false, content: [] }
+    return await fake.waterfall('tools/post-execute', [exec, result], () => ({ kind: 'accept' }))
+}
+
+function turnStopAs(fake: FakeHost, agent: unknown, turn = 1): Promise<void> {
+    return fake.waterfall('agent/turn-stopping', { agent, turn, signal: new AbortController().signal }, () => undefined)
+}
+
+/** A gate command that records one execution per call (no shell interpretation). */
+function countingCommand(counterFile: string): string {
+    return `node -e "require('fs').appendFileSync('${counterFile}','x')"`
+}
+
+function runCount(counterFile: string): number {
+    return fs.existsSync(counterFile) ? (fs.readFileSync(counterFile, 'utf8').match(/x/g) ?? []).length : 0
+}
+
 /** Create a committed git workspace (the fingerprint trigger needs a repo). */
 function gitWorkspace(prefix: string): string {
     const cwd = tempWorkspace(prefix)
@@ -840,4 +864,115 @@ test('with logFileTemplate each workspace logs to its own file (regression)', as
     const shared = fs.readFileSync(path.join(dir, 'quality-gate.log'), 'utf8')
     assert.doesNotMatch(shared, /quality_gate_run: /)
     assert.match(shared, /applied \(/)
+})
+
+// --- delegated child sessions skip the turn-stop gate (TC-6501..TC-6505) ----
+
+test('TC-6501: the main session turn-stop still runs the full command set and records the gate', async () => {
+    const cwd = tempWorkspace('quality-gate-main-ts-')
+    const counter = path.join(tempWorkspace('quality-gate-main-ts-count-'), 'runs.txt')
+    const fake = host({
+        cwd,
+        config: config({
+            commands: [
+                { id: 'test', name: '单元测试', command: countingCommand(counter), required: true, phase: 'gate' },
+                { id: 'lint', name: 'lint', command: OK, required: false, phase: 'lint' },
+            ],
+        }),
+    })
+    const { id, store } = bindMission(cwd, 'main turn stop')
+
+    await write(fake)
+    await turnStop(fake, 1)
+
+    assert.equal(runCount(counter), 1, 'the main session gate must run the configured command set')
+    const gate = store.lastGate(id, { source: 'dsh-quality-gate' })
+    assert.equal(gate?.state, 'PASS')
+    assert.equal(gate?.scope?.full, true)
+    const log = fs.readFileSync(path.join(cwd, 'quality-gate.log'), 'utf8')
+    assert.match(log, /收尾门禁 PASS（触发：pendingWrites/)
+    assert.doesNotMatch(log, /委派子会话跳过收尾门禁/)
+})
+
+test('TC-6502: a delegated child turn-stop is skipped: no command, no gate, one info log', async () => {
+    const cwd = tempWorkspace('quality-gate-child-skip-')
+    const counter = path.join(tempWorkspace('quality-gate-child-skip-count-'), 'runs.txt')
+    const fake = host({
+        cwd,
+        config: config({
+            commands: [{ id: 'test', name: '单元测试', command: countingCommand(counter), required: true, phase: 'gate' }],
+        }),
+    })
+    const { id, store } = bindMission(cwd, 'child skip')
+    const child = childAgent(cwd, 'child-session-1', 'session-1')
+
+    // The child really did write: its pendingWrites counter is raised...
+    await writeAs(fake, child)
+    const status = runText(await fake.runTool('quality_gate_status', {}, { agent: child }))
+    assert.match(status, /pendingWrites=1/)
+
+    // ...yet its turn-stop is skipped: no command runs and no gate is recorded.
+    await turnStopAs(fake, child, 1)
+    assert.equal(runCount(counter), 0)
+    assert.equal(store.readGates(id).length, 0)
+    const log = fs.readFileSync(path.join(cwd, 'quality-gate.log'), 'utf8')
+    assert.match(log, /委派子会话跳过收尾门禁（由主会话负责）/)
+})
+
+test('TC-6503: a child write still triggers the main session fingerprint gate (regression)', async () => {
+    const cwd = gitWorkspace('quality-gate-child-fp-')
+    const counter = path.join(tempWorkspace('quality-gate-child-fp-count-'), 'runs.txt')
+    const fake = host({
+        cwd,
+        config: config({
+            commands: [{ id: 'test', name: '单元测试', command: countingCommand(counter), required: true, phase: 'gate' }],
+        }),
+    })
+    const { id, store } = bindMission(cwd, 'child write fingerprint')
+    const child = childAgent(cwd, 'child-session-1', 'session-1')
+
+    // The main session's write establishes the recorded fingerprint baseline.
+    await write(fake)
+    await turnStop(fake, 1)
+    assert.equal(runCount(counter), 1)
+    assert.equal(store.readGates(id).length, 1)
+    assert.equal(store.lastGate(id, { source: 'dsh-quality-gate' })?.state, 'PASS')
+
+    // The child edits the tracked file and then stops: its own turn-stop is skipped...
+    fs.appendFileSync(path.join(cwd, 'src.txt'), 'child\n')
+    await writeAs(fake, child)
+    await turnStopAs(fake, child, 1)
+    assert.equal(runCount(counter), 1, 'the child turn-stop must not run the command set')
+    assert.equal(store.readGates(id).length, 1, 'the child turn-stop must not write a gate record')
+
+    // ...but the main session's next turn-stop sees the moved diff digest.
+    await turnStop(fake, 2)
+    assert.equal(runCount(counter), 2, 'the main session fingerprint trigger runs the full command set')
+    assert.equal(store.readGates(id).length, 2)
+    assert.equal(store.lastGate(id, { source: 'dsh-quality-gate' })?.state, 'PASS')
+    const log = fs.readFileSync(path.join(cwd, 'quality-gate.log'), 'utf8')
+    assert.match(log, /收尾门禁 PASS（触发：fingerprint/)
+})
+
+test('TC-6505: repeated child turn-stops stay skipped and the skip log is written only once', async () => {
+    const cwd = tempWorkspace('quality-gate-child-once-')
+    const counter = path.join(tempWorkspace('quality-gate-child-once-count-'), 'runs.txt')
+    const fake = host({
+        cwd,
+        config: config({
+            commands: [{ id: 'test', name: '单元测试', command: countingCommand(counter), required: true, phase: 'gate' }],
+        }),
+    })
+    const { id, store } = bindMission(cwd, 'child skip once')
+    const child = childAgent(cwd, 'child-session-1', 'session-1')
+
+    await writeAs(fake, child)
+    await turnStopAs(fake, child, 1)
+    await turnStopAs(fake, child, 1)
+    await turnStopAs(fake, child, 2)
+
+    assert.equal(runCount(counter), 0)
+    assert.equal(store.readGates(id).length, 0)
+    const log = fs.readFileSync(path.join(cwd, 'quality-gate.log'), 'utf8')
+    assert.equal((log.match(/委派子会话跳过收尾门禁（由主会话负责）/g) ?? []).length, 1)
 })
